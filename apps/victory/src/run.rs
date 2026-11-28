@@ -226,6 +226,30 @@ pub fn run(
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
+    // LOCAL TESTING ONLY (branch re-pool): the title's physical page manager
+    // rebuilt and hooked (VICTORY_PAGE_POOL=1 as the title has it, =2 pages
+    // that follow one another).
+    #[cfg(windows)]
+    if execute && victory_loader::page_pool::asked() > 0 {
+        let mode = victory_loader::page_pool::asked();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        match unsafe { victory_loader::page_pool::apply(image.base(), size, mode) } {
+            Ok(()) => {
+                println!("page pool: the title's map_pages and unmap_page replaced by the rebuild (mode {mode})");
+                std::thread::Builder::new()
+                    .name("victory-page-pool".into())
+                    .spawn(|| loop {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                        let [after, run, head, back, none] = victory_loader::page_pool::stats();
+                        let (total, free, longest) = victory_loader::page_pool::pool();
+                        tracing::info!(after, run, head, back, none, total, free, longest, "page pool: pages taken after their neighbour's, at a free run's start, from the head; given back; maps without a free page");
+                    })
+                    .ok();
+            }
+            Err(why) => println!("page pool: not hooked: {why}"),
+        }
+    }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
