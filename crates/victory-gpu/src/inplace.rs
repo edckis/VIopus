@@ -1148,6 +1148,31 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
             drop((placed, opened));
             windows_sys::Win32::Foundation::CloseHandle(handle);
         }
+        // LOCAL TESTING ONLY: card memory the CPU maps (resizable BAR): how
+        // fast the CPU writes and reads it, and the card reads it.
+        if let Some(host) = crate::host::host()
+            && let Some((buffer, data)) = host.mapped_card_buffer(bytes as u64, true)
+        {
+            let started = std::time::Instant::now();
+            std::ptr::write_bytes(data, 0x5a, bytes);
+            let write_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let probe = (16usize << 20).min(bytes);
+            let started = std::time::Instant::now();
+            let mut sum = 0u64;
+            for i in (0..probe).step_by(8) {
+                sum = sum.wrapping_add((data.add(i) as *const u64).read_volatile());
+            }
+            let read_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let speed = rig.copy_ms(&buffer, bytes as u64).ok();
+            p.lines.push(format!(
+                "LOCAL card memory the CPU maps, {mb} MB: CPU writes it in {write_ms:.1} ms ({:.1} GB/s); CPU reads 16 MB in {read_ms:.1} ms ({:.2} GB/s, sum {sum:#x}); the card copies it out in {} ms",
+                bytes as f64 / write_ms / 1e6,
+                probe as f64 / read_ms / 1e6,
+                ms(speed)
+            ));
+        } else {
+            p.lines.push("LOCAL card memory the CPU maps: not offered here".to_owned());
+        }
         // Today's kind of host copy, for the comparison.
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,

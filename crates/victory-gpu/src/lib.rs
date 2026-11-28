@@ -89,6 +89,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+pub mod vram;
+#[cfg(windows)]
 #[allow(dead_code)] // milestone 1 of the core rebuild: its users come with milestone 2
 mod direct;
 #[cfg(windows)]

@@ -3259,6 +3259,12 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // LOCAL TESTING ONLY: the most lazy copy-back could save (nothing the
+        // card writes reaches title memory; the picture may break).
+        static NO_LANDING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *NO_LANDING.get_or_init(|| std::env::var_os("VICTORY_NO_LANDING").is_some_and(|v| v == "1")) {
+            return;
+        }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         // VIopus core rebuild: reads of these pages in place would see the
@@ -5276,6 +5282,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let big = cards() && (size >= card_limits().0 || card_all()) && !inplace_big();
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
+        if let Some(placed) = crate::vram::place_for(key.0, len) {
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -5596,7 +5606,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if let Some(placed) = crate::vram::place_for(start, len).or_else(|| crate::port::place_for(start, len, true)).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());

@@ -114,6 +114,16 @@ pub extern "system" fn XMemVirtualAlloc(
         },
     };
     let asked = protect;
+    // LOCAL TESTING ONLY (branch re-pool): write-combined graphics memory the
+    // title commits goes to the card's memory the CPU maps (VICTORY_WC_VRAM=1).
+    if base.is_null()
+        && kind & MEM_COMMIT != 0
+        && protect & 0x400 != 0
+        && let Some(at) = victory_gpu::vram::title_alloc(size, highest)
+    {
+        note_protection(asked, kind, flags, at, size);
+        return at as *mut c_void;
+    }
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
         p => p,
