@@ -209,6 +209,10 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // LOCAL TESTING ONLY: committed graphics memory for the write-site census.
+    if !at.is_null() && kind & MEM_COMMIT != 0 && asked & 0x2000 != 0 {
+        crate::census::allocated(at as usize, size, asked);
+    }
     at
 }
 

@@ -11,6 +11,8 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+#[cfg(windows)]
+pub mod census;
 mod host;
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
