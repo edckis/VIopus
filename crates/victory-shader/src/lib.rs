@@ -64,6 +64,11 @@ mod local_count {
                 let Ok(ins) = crate::gfx10::decode(&p.code) else { println!("{path}\t{:?}\tdecode failed", p.stage); continue };
                 let hints = ins.iter().filter(|i| i.name().is_some_and(|n| n.starts_with("s_waitcnt") || n == "s_nop" || n.starts_with("s_inst_prefetch") || n.starts_with("s_clause"))).count();
                 println!("{path}\t{:?}\t{}\t{}\t{}", p.stage, ins.len(), ins.len() - hints, p.vgprs);
+                if std::env::var_os("VICTORY_COUNT_NAMES").is_some() {
+                    for i in &ins {
+                        println!("    {:5x} {} {:08x?}", i.offset, i.name().unwrap_or("?"), i.words);
+                    }
+                }
                 if std::env::var_os("VICTORY_COUNT_FAMILIES").is_some() {
                     let mut f = std::collections::BTreeMap::<&str, usize>::new();
                     for i in &ins {
