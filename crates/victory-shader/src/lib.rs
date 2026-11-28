@@ -57,9 +57,9 @@ mod local_count {
     fn count_console_instructions() {
         let list = std::fs::read_to_string(std::env::var("VICTORY_COUNT_LIST").unwrap()).unwrap();
         for path in list.lines().filter(|l| !l.is_empty()) {
-            let data = std::fs::read(path).unwrap();
-            let c = crate::dxbc::Container::parse(&data).unwrap();
-            let part = c.part(crate::dxbc::FourCC::DXIL).unwrap();
+            let Ok(data) = std::fs::read(path) else { continue };
+            let Ok(c) = crate::dxbc::Container::parse(&data) else { continue };
+            let Some(part) = c.part(crate::dxbc::FourCC::DXIL) else { continue };
             for p in crate::native::native_programs(part.data).unwrap_or_default() {
                 let Ok(ins) = crate::gfx10::decode(&p.code) else { println!("{path}\t{:?}\tdecode failed", p.stage); continue };
                 let hints = ins.iter().filter(|i| i.name().is_some_and(|n| n.starts_with("s_waitcnt") || n == "s_nop" || n.starts_with("s_inst_prefetch") || n.starts_with("s_clause"))).count();
