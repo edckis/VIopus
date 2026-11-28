@@ -250,6 +250,29 @@ pub fn run(
             Err(why) => println!("page pool: not hooked: {why}"),
         }
     }
+    // LOCAL TESTING ONLY (branch re-pool): the big streaming pool's slot
+    // allocator hooked (VICTORY_TILE_POOL=1 counted, =2 slots that follow).
+    #[cfg(windows)]
+    if execute && victory_loader::tile_pool::asked() > 0 {
+        let mode = victory_loader::tile_pool::asked();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        match unsafe { victory_loader::tile_pool::apply(image.base(), size, mode) } {
+            Ok(()) => {
+                println!("tile pool: the slot allocator's six call sites hooked (mode {mode})");
+                std::thread::Builder::new()
+                    .name("victory-tile-pool".into())
+                    .spawn(|| loop {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                        let [after, run, head, back] = victory_loader::tile_pool::stats();
+                        let (free, longest) = victory_loader::tile_pool::pool();
+                        tracing::info!(after, run, head, back, free, longest, "tile pool: slots taken after their neighbour's, at a free run's start, from the head; given back; free slots, longest free run");
+                    })
+                    .ok();
+            }
+            Err(why) => println!("tile pool: not hooked: {why}"),
+        }
+    }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]

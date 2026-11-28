@@ -29,6 +29,8 @@ pub mod descriptor_sites;
 pub mod frame_rate;
 #[cfg(windows)]
 pub mod page_pool;
+#[cfg(windows)]
+pub mod tile_pool;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;

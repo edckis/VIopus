@@ -1300,6 +1300,35 @@ fn arrange_any(base: usize, pages: &[usize]) {
 }
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null/// `pages` unmaps. Returns `address`, or null if a page or the host fails.
+/// LOCAL TESTING ONLY: per call site of the title (two frames) and section
+/// size, how many calls and pages; logged every 10 s.
+fn map_callers(n: usize, pages: Option<&[usize]>) {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    type Key = (String, u64);
+    static TALLY: std::sync::Mutex<Option<(HashMap<Key, (u64, u64)>, std::time::Instant)>> = std::sync::Mutex::new(None);
+    let mut frames = [std::ptr::null_mut(); 3];
+    // SAFETY: fills at most `frames.len()` return addresses.
+    let got = unsafe { RtlCaptureStackBackTrace(2, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let site: Vec<String> = frames[..usize::from(got)].iter().map(|&f| victory_loader::locate(f as usize)).collect();
+    let section = pages
+        .and_then(|p| p.first())
+        .and_then(|first| page_table().pages.get(first).map(|s| (s.section.pages * PAGE) as u64 >> 20))
+        .unwrap_or(0);
+    let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+    let (map, since) = t.get_or_insert_with(|| (HashMap::new(), std::time::Instant::now()));
+    let e = map.entry((site.join(" < "), section)).or_insert((0, 0));
+    e.0 += 1;
+    e.1 += n as u64;
+    if since.elapsed().as_secs() >= 10 {
+        let mut all: Vec<_> = map.drain().collect();
+        all.sort_by_key(|e| std::cmp::Reverse(e.1.1));
+        for ((site, mb), (calls, pages)) in all.into_iter().take(8) {
+            tracing::info!(calls, pages, section_mb = mb, site, "LOCAL map callers: XMemMapPhysicalPages");
+        }
+        *since = std::time::Instant::now();
+    }
+}
+
 pub extern "system" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
@@ -1310,6 +1339,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    // LOCAL TESTING ONLY (branch re-pool): who maps which section's pages.
+    if std::env::var_os("VICTORY_MAP_CALLERS").is_some_and(|v| v == "1") {
+        map_callers(n, pages.as_deref());
+    }
     if port_on()
         && let Some(pages) = &pages
     {
