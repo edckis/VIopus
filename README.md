@@ -24,7 +24,11 @@ A personal fork of [VIctory](https://github.com/Marvisak/VIctory), the compatibi
 
 **This repository contains no game files, code or assets.** You need your own copy of the title. VIopus is not affiliated with or endorsed by the title's developer or publisher.
 
-## Where it stands (2026-11-27)
+## Where it stands (2026-11-28)
+
+**The limits are reached for now.** About 20 fps standing and 21–28 on foot in the city on this PC. Two days of measured experiments found no change that moves that by more than a few percent: the layer's own levers are spent, and the big ones are blocked by the Windows graphics stack and by how the game is written. What was tried, and why it does not help, is in [docs/where-the-limits-are.md](docs/where-the-limits-are.md).
+
+### Measurements of 2026-11-27
 
 These runs use the Series S profile and the same test save: a city street at noon, about 12,000 draws a frame standing. Each run is 90 s standing, then 90 s running on foot (about 7,000 draws a frame), using `tools\bench7.ps1`. The test save is reset before every run, so the place and hour are always the same. Runs of the same build on different days differ by 1.5–4 fps, so treat small differences as noise.
 
