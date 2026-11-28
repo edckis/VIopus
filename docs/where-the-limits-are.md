@@ -8,7 +8,7 @@ The PC is a Ryzen 7 9800X3D and RX 9070 XT running Windows 11, with the Series S
 - **The levers that would be worth a lot are blocked**, by the Windows graphics stack and by how the game is written.
 - **Every other public fork reports the same wall** on comparable scenes.
 
-All results are clean alternating A/B runs with `tools\bench7.ps1`. Each launch starts from cleared settings, and every run's log is checked for its switch. `tools\memguard.ps1` (on branch `core-rebuild`) watched every run.
+All results are clean alternating A/B runs with `tools\bench7.ps1`. Each launch starts from cleared settings, and every run's log is checked for its switch. `tools\memguard.ps1` watched every run.
 
 ## What a frame is made of
 
