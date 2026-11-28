@@ -250,6 +250,17 @@ pub fn run(
             Err(why) => println!("page pool: not hooked: {why}"),
         }
     }
+    // LOCAL TESTING ONLY (branch re-pool): one more frame in flight
+    // (VICTORY_FRAMES_AHEAD=1).
+    #[cfg(windows)]
+    if execute && victory_loader::frames_ahead::asked() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        match unsafe { victory_loader::frames_ahead::apply(image.base(), size) } {
+            Ok(()) => println!("frames ahead: the frame sync waits for frames older than the last two (ring at {:#x})", victory_loader::frames_ahead::ring()),
+            Err(why) => println!("frames ahead: not patched: {why}"),
+        }
+    }
     // LOCAL TESTING ONLY (branch re-pool): the big streaming pool's slot
     // allocator hooked (VICTORY_TILE_POOL=1 counted, =2 slots that follow).
     #[cfg(windows)]

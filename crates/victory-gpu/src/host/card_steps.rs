@@ -197,13 +197,57 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
     }
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| match step {
-            Step::Refresh(shadow, at, len) => copies
-                .iter()
-                .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
-            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
+            Step::Refresh(shadow, at, len) => copies.iter().any(|w| {
+                // VIopus: both title memory in place: the refresh does
+                // nothing, and the card writes the very bytes read, in queue
+                // order (`VICTORY_CARD_STEPS_INPLACE=1`).
+                let same_memory = inplace_refresh() && shadow.in_place() && w.shadow.as_ref().is_some_and(|s| s.in_place());
+                let hit = !same_memory
+                    && w.from < *at + *len
+                    && *at < w.to
+                    && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow));
+                #[cfg(feature = "diagnostics")]
+                if hit {
+                    why_read(format!(
+                        "refresh of a host copy (in place {}, span {:#x}+{:#x}) over a card copy's destination {:#x}..{:#x} (writer in place {}, writer span {:?}), refresh {:#x}+{:#x}",
+                        shadow.in_place(),
+                        shadow.span().0,
+                        shadow.span().1,
+                        w.from,
+                        w.to,
+                        w.shadow.as_ref().is_some_and(|s| s.in_place()),
+                        w.shadow.as_ref().map(|s| s.span()),
+                        at,
+                        len
+                    ));
+                }
+                hit
+            }),
+            Step::Host(_, (from, to)) => {
+                let hit = copies.iter().any(|w| w.from < *to && *from < w.to);
+                #[cfg(feature = "diagnostics")]
+                if hit {
+                    why_read(format!("a host step reads {from:#x}..{to:#x}"));
+                }
+                hit
+            }
             _ => false,
         })
     })
+}
+
+/// LOCAL TESTING: what made [`copied_read`] say yes, logged now and then.
+#[cfg(feature = "diagnostics")]
+fn why_read(what: String) {
+    static SEEN: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let map = seen.get_or_insert_with(std::collections::HashMap::new);
+    let key = what.split(", refresh").next().unwrap_or(&what).to_owned();
+    let n = map.entry(key).or_insert(0);
+    *n += 1;
+    if n.is_power_of_two() {
+        tracing::info!("card steps, read through another host copy ({}x): {what}", *n);
+    }
 }
 
 /// What a step of a submission does to title memory, as the plan sees it.
@@ -392,8 +436,20 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// source lies in the graphics heap in place stood 8-10 ms waiting for the
 /// card.
 fn inplace_holders() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_INPLACE").is_some_and(|v| v == "1"))
+    inplace_level() >= 1
+}
+
+/// `VICTORY_CARD_STEPS_INPLACE=2` also: a refresh of title memory in place
+/// does not stand in the way of a copy done on the card whose destination
+/// is title memory in place too (the same bytes; the refresh does nothing).
+/// Before, that refusal stood about 5 ms a frame waiting for the card.
+fn inplace_refresh() -> bool {
+    inplace_level() >= 2
+}
+
+fn inplace_level() -> u32 {
+    static LEVEL: OnceLock<u32> = OnceLock::new();
+    *LEVEL.get_or_init(|| std::env::var("VICTORY_CARD_STEPS_INPLACE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 /// The host copy that holds `[from, to)` on the card once what `writers`
