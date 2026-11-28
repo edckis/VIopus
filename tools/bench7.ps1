@@ -2,11 +2,14 @@
 # then -Seconds (45) standing: game fps/ms/prep/draws from the log, the game's private bytes and free RAM.
 # Optional -Move: a further -Seconds running around (W+A/D+F). Closes the game at the end.
 # Usage: bench7.ps1 -Tag name -Env "VICTORY_PORT_ALL=0;VICTORY_INPLACE=0" [-Move]
-param([string]$Tag = 'x', [string]$Env = '', [int]$Threshold = 3500, [switch]$Move, [int]$Settle = 20, [int]$Seconds = 45)
+param([string]$Tag = 'x', [string]$Env = '', [int]$Threshold = 3500, [switch]$Move, [int]$Settle = 20, [int]$Seconds = 45, [string]$Kill = '')
 $scr = $PSScriptRoot
 $log = "$scr\gk.err"; $out = "$scr\bench7-$Tag.txt"
 Remove-Item $out -ErrorAction SilentlyContinue
 function Say($m) { $l = ("{0:HH:mm:ss} {1}" -f (Get-Date), $m); $l | Add-Content $out; $l }
+# LOCAL (re-pool): -Kill refresh,landing,... adds a phase with those switched off mid-run (port plan 0.1).
+$flag = "$env:TEMP\victory-kill.flag"; Remove-Item $flag -ErrorAction SilentlyContinue
+if ($Kill) { $Env = "$Env;VICTORY_KILL=all;VICTORY_KILL_FILE=$flag" }
 & "$scr\gk.ps1" launch ("GK_TESTDATA=1;VICTORY_PIPELINE_WAIT_MS=10;" + $Env) | Out-Null
 $game = $null; for ($i = 0; $i -lt 60 -and -not $game; $i++) { Start-Sleep 1; $game = Get-Process victory -ErrorAction SilentlyContinue | Select-Object -First 1 }
 if (-not $game) { Say "$Tag no game"; exit 1 }
@@ -32,6 +35,7 @@ function Phase($name, [scriptblock]$during) {
   Say ("{0} {1}: game fps {2:N2} (min {3:N1}) ms {4:N1} prep {5:N1} draws {6:N0} | private {7:N1} GB max {8:N1} | free RAM min {9:N1} GB{10}" -f $Tag, $name, ($fps | Measure-Object fps -Average).Average, ($fps | Measure-Object fps -Minimum).Minimum, ($fps | Measure-Object ms -Average).Average, ($fps | Measure-Object prep -Average).Average, ($fps | Measure-Object draws -Average).Average, ($mem | Measure-Object priv -Average).Average, ($mem | Measure-Object priv -Maximum).Maximum, ($mem | Measure-Object free -Minimum).Minimum, $(if ($game.HasExited) { ' | GAME EXITED' } else { '' }))
 }
 Phase 'standing' $null
+if ($Kill -and -not $game.HasExited) { foreach ($k in $Kill.Split('|')) { if ($game.HasExited) { break }; Set-Content $flag $k; Start-Sleep 6; Phase "killed($k)" $null; Remove-Item $flag -ErrorAction SilentlyContinue; Start-Sleep 6 }; if (-not $game.HasExited) { Phase 'restored' $null } }
 if ($Move -and -not $game.HasExited) { $dirs = 'W,A,F', 'W,D,F', 'W,F'; Phase 'moving' { param($k) & "$scr\gk.ps1" keys $dirs[$k % 3] 4 | Out-Null } }
 $sub = Get-Content $log -Tail 3000 | Where-Object { $_ -match 'that thread worked ([\d.]+) ms; threads of the title waited .*? ([\d.]+) ms at presents' } | Select-Object -Last 1
 if ($sub -match 'that thread worked ([\d.]+) ms; threads of the title waited .*? ([\d.]+) ms at presents') { Say "  submit thread worked $($matches[1]) ms/frame; title waited $($matches[2]) ms at presents" }

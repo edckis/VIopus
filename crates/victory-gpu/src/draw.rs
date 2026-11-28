@@ -3688,7 +3688,7 @@ impl State {
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         // LOCAL TESTING ONLY: the most constant copies cost (none made).
                         static NO_CBV_COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        if !*NO_CBV_COPY.get_or_init(|| std::env::var_os("VICTORY_NO_CBV_COPY").is_some_and(|v| v == "1")) {
+                        if !*NO_CBV_COPY.get_or_init(|| std::env::var_os("VICTORY_NO_CBV_COPY").is_some_and(|v| v == "1")) && !crate::kill::on(crate::kill::CBV) {
                             list.defer_constants(to, address as *const u8, size as usize, slot);
                         }
                         host.constant_at(index, &buffer, gpu, size);

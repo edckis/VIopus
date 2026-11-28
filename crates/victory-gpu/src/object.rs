@@ -50,6 +50,16 @@ pub struct Object {
 unsafe impl Sync for Object {}
 
 impl Object {
+    /// LOCAL TESTING ONLY: the method table, and swapping it (API census).
+    #[cfg(windows)]
+    pub(crate) fn functions(&self) -> *const *const () {
+        self.functions
+    }
+    #[cfg(windows)]
+    pub(crate) fn set_functions(&mut self, f: *const *const ()) {
+        self.functions = f;
+    }
+
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
             functions: table.0.as_ptr(),

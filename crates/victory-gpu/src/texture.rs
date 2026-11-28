@@ -729,6 +729,10 @@ pub(crate) struct Digest(pub(crate) u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+    // LOCAL TESTING ONLY: kill switch (no texture uploads).
+    if crate::kill::on(crate::kill::TEXTURES) {
+        return;
+    }
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()

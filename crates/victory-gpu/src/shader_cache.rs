@@ -179,6 +179,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    save_container(container);
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
@@ -591,4 +592,30 @@ mod tests {
         let (s, r, c) = stale_counts();
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
     }
+}
+
+/// LOCAL TESTING ONLY (branch re-pool, port plan 0.3): the first
+/// `VICTORY_SHADER_SAVE_COUNT` (200) distinct console containers, written
+/// to the directory `VICTORY_SHADER_SAVE` as `<length>-<fnv64>.dxbc`.
+fn save_container(container: &[u8]) {
+    static DIR: std::sync::OnceLock<Option<(PathBuf, usize)>> = std::sync::OnceLock::new();
+    static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let Some((dir, most)) = DIR.get_or_init(|| {
+        let dir = PathBuf::from(std::env::var_os("VICTORY_SHADER_SAVE")?);
+        let most = std::env::var("VICTORY_SHADER_SAVE_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+        let _ = std::fs::create_dir_all(&dir);
+        Some((dir, most))
+    }) else {
+        return;
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in container {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= *most || seen.contains(&h) {
+        return;
+    }
+    seen.push(h);
+    let _ = std::fs::write(dir.join(format!("{}-{h:016x}.dxbc", container.len())), container);
 }

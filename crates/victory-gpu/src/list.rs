@@ -577,6 +577,12 @@ fn new_list(
     #[cfg(windows)]
     if thin::on() {
         let mut list = boxed(kind, pipeline, true);
+        // LOCAL TESTING ONLY: port plan 0.4, who calls the list methods.
+        if crate::apicensus::on()
+            && let Some(t) = crate::apicensus::table(list.object.functions())
+        {
+            list.object.set_functions(t);
+        }
         list.thin.begin(kind, pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     }

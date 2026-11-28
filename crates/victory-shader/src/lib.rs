@@ -46,3 +46,48 @@ pub enum ShaderError {
     #[error("GFX10 code at {offset:#x}: {what} is not supported")]
     Unsupported { offset: usize, what: &'static str },
 }
+
+/// LOCAL TESTING ONLY (branch re-pool, port plan 0.2): instruction counts of
+/// console programs. `VICTORY_COUNT_LIST=<file of .cdxil paths>`; run with
+/// `cargo test -p victory-shader --release --lib local_count -- --ignored --nocapture`.
+#[cfg(test)]
+mod local_count {
+    #[test]
+    #[ignore]
+    fn count_console_instructions() {
+        let list = std::fs::read_to_string(std::env::var("VICTORY_COUNT_LIST").unwrap()).unwrap();
+        for path in list.lines().filter(|l| !l.is_empty()) {
+            let data = std::fs::read(path).unwrap();
+            let c = crate::dxbc::Container::parse(&data).unwrap();
+            let part = c.part(crate::dxbc::FourCC::DXIL).unwrap();
+            for p in crate::native::native_programs(part.data).unwrap_or_default() {
+                let Ok(ins) = crate::gfx10::decode(&p.code) else { println!("{path}\t{:?}\tdecode failed", p.stage); continue };
+                let hints = ins.iter().filter(|i| i.name().is_some_and(|n| n.starts_with("s_waitcnt") || n == "s_nop" || n.starts_with("s_inst_prefetch") || n.starts_with("s_clause"))).count();
+                println!("{path}\t{:?}\t{}\t{}\t{}", p.stage, ins.len(), ins.len() - hints, p.vgprs);
+                if std::env::var_os("VICTORY_COUNT_FAMILIES").is_some() {
+                    let mut f = std::collections::BTreeMap::<&str, usize>::new();
+                    for i in &ins {
+                        let n = i.name().unwrap_or("?");
+                        let k = if n.starts_with("s_waitcnt") || n == "s_nop" || n.starts_with("s_clause") || n.starts_with("s_inst_prefetch") {
+                            "hint"
+                        } else if n.starts_with("s_load") || n.starts_with("s_buffer_load") {
+                            "scalar load"
+                        } else if n.starts_with("s_cbranch") || n.starts_with("s_branch") || n.contains("saveexec") {
+                            "branch/exec"
+                        } else if ["buffer_", "global_", "image_", "scratch_", "flat_"].iter().any(|p| n.starts_with(p)) {
+                            "memory"
+                        } else if n.starts_with("ds_") {
+                            "lds"
+                        } else if n.starts_with("s_") {
+                            "scalar alu"
+                        } else {
+                            "vector alu"
+                        };
+                        *f.entry(k).or_default() += 1;
+                    }
+                    println!("  families {f:?}");
+                }
+            }
+        }
+    }
+}

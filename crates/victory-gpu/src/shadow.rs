@@ -3195,7 +3195,7 @@ impl Shadow {
         let len = len.min(self.start + self.len - address);
         // LOCAL TESTING ONLY: the most refreshes cost (none made).
         static NO_REFRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *NO_REFRESH.get_or_init(|| std::env::var_os("VICTORY_NO_REFRESH").is_some_and(|v| v == "1")) {
+        if *NO_REFRESH.get_or_init(|| std::env::var_os("VICTORY_NO_REFRESH").is_some_and(|v| v == "1")) || crate::kill::on(crate::kill::REFRESH) {
             return;
         }
         if crate::direct::on() {
@@ -3275,7 +3275,7 @@ impl Shadow {
         // LOCAL TESTING ONLY: the most lazy copy-back could save (nothing the
         // card writes reaches title memory; the picture may break).
         static NO_LANDING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *NO_LANDING.get_or_init(|| std::env::var_os("VICTORY_NO_LANDING").is_some_and(|v| v == "1")) {
+        if *NO_LANDING.get_or_init(|| std::env::var_os("VICTORY_NO_LANDING").is_some_and(|v| v == "1")) || crate::kill::on(crate::kill::LANDING) {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
