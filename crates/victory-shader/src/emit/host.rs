@@ -143,11 +143,24 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
                 ) else {
                     break;
                 };
-                if adapter.GetDesc1().is_ok_and(|desc| !software(&desc))
-                    && let Ok(device) = create(Some(&adapter))
-                    && shader_model(&device).is_ok_and(|sm| sm.0 >= D3D_SHADER_MODEL_6_6.0)
-                {
-                    return Ok(device);
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                if software(&desc) {
+                    continue;
+                }
+                match create(Some(&adapter)) {
+                    Ok(device) if shader_model(&device).is_ok_and(|sm| sm.0 >= D3D_SHADER_MODEL_6_6.0) => {
+                        return Ok(device);
+                    }
+                    Ok(_) => {}
+                    // VIopus: a card that refuses a device (E_OUTOFMEMORY
+                    // after a run killed with GPU work stuck) was passed
+                    // over in silence for the integrated GPU, whose first
+                    // present then removed the device. Say so.
+                    Err(e) => eprintln!(
+                        "VIctory: no D3D12 device on {} ({e}); trying the next adapter. \
+                         If this is your main graphics card, reset the graphics driver (Win+Ctrl+Shift+B) or restart the PC.",
+                        String::from_utf16_lossy(&desc.Description).trim_end_matches('\0')
+                    ),
                 }
             }
         }
