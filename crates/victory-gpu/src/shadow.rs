@@ -3185,6 +3185,11 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        // LOCAL TESTING ONLY: the most refreshes cost (none made).
+        static NO_REFRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *NO_REFRESH.get_or_init(|| std::env::var_os("VICTORY_NO_REFRESH").is_some_and(|v| v == "1")) {
+            return;
+        }
         if crate::direct::on() {
             crate::direct::refresh_asked(address, len, self.written());
         }
