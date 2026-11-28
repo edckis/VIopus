@@ -1,6 +1,8 @@
 # Where the limits are (2026-11-28)
 
-**Short version: on this PC no change available today moves the frame rate in a meaningful way.**
+**Update, 2026-11-28 night: a GPU profile showed the card is not the wall, and gave a first +9%.** See [the section at the end](#update-a-gpu-profile-2026-11-28-night). The rest of this page is the state before it.
+
+**Short version (before the profile): on this PC no change available today moves the frame rate in a meaningful way.**
 
 The PC is a Ryzen 7 9800X3D and RX 9070 XT running Windows 11, with the Series S profile. VIopus runs the open-world city at about 20 fps standing and 21–28 fps on foot. Two days of measured experiments, listed below, found nothing that moves that by more than a few percent:
 
@@ -65,3 +67,26 @@ None of these is available now:
 3. **Rebuilding the layer on Vulkan under Linux,** where that mapping exists. That is a project of months.
 
 The reverse-engineering details of the game's code stay private and are not in this repository.
+
+
+## Update: a GPU profile (2026-11-28, night)
+
+**How it was taken.** AMD's Radeon Developer Tool Suite (a portable zip). `RadeonDeveloperPanelCLI.exe -m profiling -p victory -o <file>.rgp --rgp-capture-mode frame` is started before the game, with its input redirected; typing `c` takes a capture of one frame. (From PowerShell, send an empty line first: the first line arrives with a byte-order mark.) The Radeon GPU Profiler needs about 10 GB of RAM to open a 250 MB capture, so close it before running the game.
+
+**What it showed:**
+
+| Question | Answer |
+|---|---|
+| Is the card the limit? | **No.** With `VICTORY_CARD_AWAKE=0` the profiler says "CPU bound", card idle 41%. The card's real work is about 24–28 ms a frame, spread over ~1,500 pipelines with no hot one. |
+| What were the 5 ms single-group dispatches on the compute queue? | VIctory's own keep-awake shader (`host/awake.rs`). It keeps the clocks up and costs nothing, but it makes the card look busy in a profile. It is worth +6% here (19.5 vs 18.1–18.4 fps), so it stays on. |
+| Are translated shaders slow? | They have about 1.7× the console's instructions (static count, 60 compute shaders), but removing a fifth of them saved only about 4% of the card's time. Not the lever now. |
+| Is the game's main thread the limit? | No. It spends about two thirds of its time waiting for GPU fences. |
+| What leaves the card idle? | The layer's hand-offs between submissions. Per frame, about 16 ms: copy-back, thread wake-ups, refreshes, job hand-offs, `VirtualProtect`. One submission a frame waited 8–10 ms for every flight to land. |
+
+**The fix for that wait** (`VICTORY_CARD_STEPS_INPLACE=1`, on in `tools/settings.cmd`):
+
+- **The cause.** One 20 KB buffer copy a frame reads the graphics heap, which is held in place. The card steps (`VICTORY_CARD_STEPS=2`) refused it with "no host copy holds all of it", so the whole submission waited for the card.
+- **Why reading on the card is correct.** Memory in place is what the earlier work writes, in queue order, so a copy done on the card reads the bytes the wait would have given.
+- **The result.** Clean alternating A/B: 20.99 and 20.88 fps on, against 19.29 and 19.10 off. The picture is unchanged, and a moving run was stable.
+
+**What is left.** About 5 ms a frame of waiting remains: a small constant fill reads bytes that a copy done on the card wrote, through another host copy. Doing that refresh on the card too is the next step.

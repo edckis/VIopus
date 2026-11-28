@@ -24,9 +24,16 @@ A personal fork of [VIctory](https://github.com/Marvisak/VIctory), the compatibi
 
 **This repository contains no game files, code or assets.** You need your own copy of the title. VIopus is not affiliated with or endorsed by the title's developer or publisher.
 
-## Where it stands (2026-11-28)
+## Where it stands (2026-11-28, night)
 
-**The limits are reached for now.** About 20 fps standing and 21–28 on foot in the city on this PC. Two days of measured experiments found no change that moves that by more than a few percent: the layer's own levers are spent, and the big ones are blocked by the Windows graphics stack and by how the game is written. What was tried, and why it does not help, is in [docs/where-the-limits-are.md](docs/where-the-limits-are.md).
+**About 21 fps standing and 21–28 on foot in the city on this PC.** A GPU profile (Radeon GPU Profiler) changed the picture:
+
+- **The card is not the wall.** With VIctory's keep-awake shader off, the profiler calls the frame CPU-bound: the card does about 24–28 ms of real work and sits idle about 40% of the frame, waiting for submissions. (The keep-awake shader, `VICTORY_CARD_AWAKE`, makes the card look fully busy in profiles; it is still worth about +6%, so it stays on.)
+- **The game's main thread is not the wall either.** It spends about two thirds of its time waiting for GPU fences.
+- **The wall is the hand-off through the layer**: copies that must land before the next submission can be prepared leave the card idle.
+- **First fix from this:** `VICTORY_CARD_STEPS_INPLACE=1` (on by default in `tools/settings.cmd`) does one copy a frame on the card instead of waiting 8–10 ms for it: **+9% standing** in clean A/B runs (20.9–21.0 vs 19.1–19.3 fps).
+
+Details are in [docs/where-the-limits-are.md](docs/where-the-limits-are.md), which also lists what was tried before.
 
 ### Measurements of 2026-11-27
 
