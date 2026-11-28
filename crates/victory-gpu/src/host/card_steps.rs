@@ -387,6 +387,15 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     })
 }
 
+/// Whether title memory in place may hold what a step reads or writes
+/// (`VICTORY_CARD_STEPS_INPLACE=1`). Before, one buffer copy a frame whose
+/// source lies in the graphics heap in place stood 8-10 ms waiting for the
+/// card.
+fn inplace_holders() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_INPLACE").is_some_and(|v| v == "1"))
+}
+
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
@@ -404,8 +413,14 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
-        return Err("no host copy holds all of it");
+    // VIopus: title memory in place is what the flights write, in queue
+    // order, so the card reads the bytes the wait would have given
+    // (`VICTORY_CARD_STEPS_INPLACE=1`).
+    if shadow.in_place() && !inplace_holders() {
+        return Err("no host copy holds all of it (its host copy is title memory in place)");
+    }
+    if (from as u64) < start || to as u64 > start + len {
+        return Err("no host copy holds all of it (it runs past the host copy)");
     }
     Ok(shadow)
 }
