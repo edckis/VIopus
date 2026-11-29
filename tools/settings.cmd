@@ -12,7 +12,9 @@ if not defined VICTORY_INDIRECT_WINDOW set "VICTORY_INDIRECT_WINDOW=1"
 if not defined VICTORY_RELAY_COPY set "VICTORY_RELAY_COPY=1"
 if not defined VICTORY_CARD_STEPS set "VICTORY_CARD_STEPS=2"
 rem VIopus 2026-11-28: copies whose source is title memory in place are done on the card instead of a full wait (+9%% standing)
-if not defined VICTORY_CARD_STEPS_INPLACE set "VICTORY_CARD_STEPS_INPLACE=1"
+if not defined VICTORY_CARD_STEPS_INPLACE set "VICTORY_CARD_STEPS_INPLACE=2"
+rem VIopus 2026-11-29: the ray-tracing builder is off, so its input geometry is not made (from ScarlettPort #399; no loss in A/B)
+if not defined VICTORY_BVH_INPUT_SKIP set "VICTORY_BVH_INPUT_SKIP=1"
 if not defined VICTORY_INDIRECT_BATCH set "VICTORY_INDIRECT_BATCH=2"
 if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
 if not defined VICTORY_TITLE_PRIORITIES set "VICTORY_TITLE_PRIORITIES=0"
