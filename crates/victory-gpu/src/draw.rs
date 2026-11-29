@@ -2875,6 +2875,15 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // VIopus (from ScarlettPort #399): the builder's input geometry, unread
+        // while the builder is off.
+        if crate::pipeline::bvh_input_skipped(self.pipeline as This) {
+            let n = crate::pipeline::BVH_INPUT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            if n == 0 || (n + 1).is_power_of_two() && n > 1000 {
+                tracing::info!(dispatches = n + 1, "ray-tracing input geometry not made while the builder is off (VICTORY_BVH_INPUT_SKIP)");
+            }
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a

@@ -429,6 +429,10 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// One of the programs that only make the builder's input geometry
+    /// ([`bvh_input_skipped`]).
+    #[cfg(windows)]
+    bvh_input: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -700,6 +704,8 @@ fn hand_out(
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
+    let bvh_input = shaders.iter().any(|s| s.stage == "compute" && BVH_INPUTS.contains(&s.hash.as_str()));
+    #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -713,6 +719,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        bvh_input,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1036,3 +1044,40 @@ mod tests {
         }
     }
 }
+
+
+/// The title's compute programs that skin, deform or unpack geometry for the
+/// ray-tracing structures only, by container hash: what they write is read
+/// by the structure builder's stages and by nothing else a frame runs.
+/// From ScarlettPort #399 (ZigZagBoi1/ScarlettPort, GPL-3.0), measured there
+/// on an RTX 3060: 45-90 dispatches a frame, 7.4-8.1 -> 12.2-13.6 fps, the
+/// picture the same.
+#[cfg(windows)]
+const BVH_INPUTS: [&str; 41] = [
+    "023439f44041b689", "1a77e876755eff12", "207bf7d2f14a87e6", "2cb480030989538a", "3cf39f4495b908d0",
+    "409e2cddc90b6d0d", "4518151afe8c6c09", "60b09004fef7f2f1", "64fe9fa3cb71d57f", "6b39336022e5e663",
+    "71ab19b0a4669299", "75bd00da58a1615c", "77edaab306206e9a", "81dc252c4d183e30", "822e62ded676ef45",
+    "827b309e779552d7", "82a2ad6d07417d36", "878933b499cfa14d", "8f9eb68d0c6dd5cf", "904e7a51e3fab26c",
+    "90a0692af4320129", "952fd529dd779b27", "96d1ef386a0ddcfb", "9db486cee396e315", "9ffcaff533995118",
+    "a567b9ef845fb680", "aff8936db59182b7", "b5a672a450b321e2", "b8e420aac4197681", "c7213dc64c67638b",
+    "c7aef9c89f12051f", "c968414adaaeb93d", "ca2c77616107b128", "cb90a66c7fe122aa", "cd34b8dd52ee5c0c",
+    "ced45910ad577dcb", "d28b4922384831fe", "d3022ba8427bc72c", "dd24ff46af3ae6ee", "e06a21f3cea46973",
+    "f16876929fa64f9f",
+];
+
+/// `VICTORY_BVH_INPUT_SKIP=1`: a dispatch of a [`BVH_INPUTS`] program is
+/// dropped while the structure builder does not run (`VICTORY_BVH_BUILDER`
+/// unset): its output would only be read by the builder.
+#[cfg(windows)]
+pub(crate) fn bvh_input_skipped(this: This) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_INPUT_SKIP").is_some_and(|v| v == "1")
+            && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+    });
+    on && !this.is_null() && pipeline(this).bvh_input
+}
+
+/// Dispatches [`bvh_input_skipped`] dropped since the start.
+#[cfg(windows)]
+pub(crate) static BVH_INPUT_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
