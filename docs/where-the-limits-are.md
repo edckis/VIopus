@@ -90,3 +90,33 @@ The reverse-engineering details of the game's code stay private and are not in t
 - **The result.** Clean alternating A/B: 20.99 and 20.88 fps on, against 19.29 and 19.10 off. The picture is unchanged, and a moving run was stable.
 
 **What is left.** About 5 ms a frame of waiting remains: a small constant fill reads bytes that a copy done on the card wrote, through another host copy. Doing that refresh on the card too is the next step.
+
+
+## Update: what does not move the frame (2026-11-29)
+
+Clean alternating A/B runs, 40 s standing, after a reboot:
+
+| Change | Result |
+|---|---|
+| Half the rendered pixels (`VICTORY_UPSCALER=6` with `VICTORY_RENDER_SCALE=0.5`, against `VICTORY_UPSCALER=6` alone) | 21.1 vs 20.5 fps (+3%). Shading is not the limit. (`VICTORY_OUTPUT=1280x720` crashes: FidelityFX's jitter phase count comes out 0 and the title divides by it.) |
+| Hot guarded blocks left unguarded longer (`VICTORY_GUARD_HOT=100`) | 19.2 vs 20.5 fps: worse. Faults fall 18%, but the refreshes' guard work doubles. The idea of upstream PR #3615 (write-watch instead of guards for hot pages) does not carry over here: our hot faults are on mapped views, which Windows will not write-watch. |
+| No copy-back of what the card writes to the 1,277 MB write-combined pool (local test switch) | 20.8 and 20.25 vs 20.2 and 20.3 fps: noise. The card waits fall from 9.5 to 4.6 ms a frame, and the picture is unchanged. |
+| The last card-steps settle removed (`VICTORY_CARD_STEPS_INPLACE=2`) | Noise, two pairs. |
+
+**Why removing waits does not help: the frame's rhythm.** Per-frame traces show frames alternating:
+
+- **Heavy frames:** about 61 ms, the card busy about 54 ms without a break.
+- **Light frames:** about 35 ms, the card done after about 11 ms and then idle.
+
+Per-command card timing split by even and odd frames shows the game's own card work is the same on both (18.1 vs 17.2 ms). So the alternation comes from the pipeline, not from extra work:
+
+- The game waits, at the end of each frame, for the card to finish the frame before it.
+- The card works in bursts.
+
+On average the card works about 32 ms a frame and idles about a third of the time.
+
+A third frame in flight would smooth this out. Patching the game's frame sync to allow one tripped the game's GPU watchdog in one run and lost the card device in another. Either way the game needs more than that one change.
+
+**A warning for anyone testing on AMD:** after a lost device (a GPU hang), this RX 9070 XT refuses new D3D12 devices (`E_OUTOFMEMORY`) until Windows restarts. The layer used to fall back in silence to the integrated GPU, whose first present then failed. It now prints a warning instead.
+
+**Profiling note:** VIctory's keep-awake shader (`VICTORY_CARD_AWAKE`) makes Radeon GPU Profiler show the card as about 95% busy. Capture with it off to see real idle time. It is still worth about +6% in play.
