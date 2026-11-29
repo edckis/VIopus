@@ -10,13 +10,23 @@ function Say($m) { $l = ("{0:HH:mm:ss} {1}" -f (Get-Date), $m); $l | Add-Content
 & "$scr\gk.ps1" launch ("GK_TESTDATA=1;VICTORY_PIPELINE_WAIT_MS=10;" + $Env) | Out-Null
 $game = $null; for ($i = 0; $i -lt 60 -and -not $game; $i++) { Start-Sleep 1; $game = Get-Process victory -ErrorAction SilentlyContinue | Select-Object -First 1 }
 if (-not $game) { Say "$Tag no game"; exit 1 }
-$hits = 0; $deadline = (Get-Date).AddMinutes(5)
+$hits = 0; $deadline = (Get-Date).AddMinutes(5); $started = Get-Date; $lastEnter = $started; $enters = 0
 while ((Get-Date) -lt $deadline -and -not $game.HasExited) {
   Start-Sleep 5
-  $m = Get-Content $log -Tail 300 -ErrorAction SilentlyContinue | Where-Object { $_ -match ' fps, ' -and $_ -match 'draws/frame' } | Select-Object -Last 1
+  $m = Get-Content $log -Tail 5000 -ErrorAction SilentlyContinue | Where-Object { $_ -match ' fps, ' -and $_ -match 'draws/frame' } | Select-Object -Last 1
   if ($m -match '(\d+) draws/frame' -and [int]$matches[1] -ge $Threshold) { $hits++ } else { $hits = 0 }
   if ($hits -ge 2) { break }
+  # Not in the world yet: the scripted Enter at 9 s can come before the title screen
+  # (slow loads after a reboot), and a release build has no scripted keys at all.
+  # A rescue only (the scripted Enter is in every build now): Enter every 15 s from 60 s on,
+  # only while the screen draws next to nothing (title or loading screen).
+  # (No fps line seen: unknown, so no key.)
+  $draws = if ($m -match '(\d+) draws/frame') { [int]$matches[1] } else { 1000000 }
+  if ($hits -eq 0 -and $draws -lt 1000 -and $enters -lt 12 -and ((Get-Date) - $started).TotalSeconds -ge 60 -and ((Get-Date) - $lastEnter).TotalSeconds -ge 15) {
+    & "$scr\gk.ps1" key Enter 0.3 | Out-Null; $lastEnter = Get-Date; $enters++
+  }
 }
+if ($enters -gt 0) { Say "  pressed Enter $enters time(s) while waiting for the world" }
 if ($game.HasExited) { Say "$Tag game exited before the world (crash?)"; exit 1 }
 if ($hits -lt 2) { Say "$Tag never reached the world"; & "$scr\gk.ps1" stop | Out-Null; exit 1 }
 Start-Sleep 45
