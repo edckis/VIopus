@@ -149,7 +149,7 @@ The numbers mean the following:
 4. Translate the shaders once. This takes about 80 s:
    ```powershell
    $env:VICTORY_CACHE_DIR = "$env:LOCALAPPDATA\VIctory\cache-viopus"
-   .\target\diag\victory.exe shaders "D:\path\to\your\game\shaders.rpf"
+   .\target\release\victory.exe shaders "D:\path\to\your\game\shaders.rpf"
    ```
 5. Run `Play-VIopus.cmd` and press Enter at the title screen.
    - It snapshots your saves before and after the game, with `tools\backup-saves.ps1`.
