@@ -3278,6 +3278,12 @@ impl Shadow {
         if *NO_LANDING.get_or_init(|| std::env::var_os("VICTORY_NO_LANDING").is_some_and(|v| v == "1")) || crate::kill::on(crate::kill::LANDING) {
             return;
         }
+        // VIopus: write-combined title memory is not read back by the title
+        // (`crate::wc`, VICTORY_WC_NO_LANDING=1).
+        if crate::wc::holds(address, len) {
+            crate::wc::skipped(len);
+            return;
+        }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         // VIopus core rebuild: reads of these pages in place would see the

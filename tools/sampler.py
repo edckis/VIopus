@@ -135,6 +135,7 @@ def main():
     ap.add_argument("--pdb-dir", default="", help="extra folder holding the exe's .pdb")
     ap.add_argument("--cpu-only", action="store_true", help="drop samples whose top frame is a wait")
     ap.add_argument("--focus", default="", help="comma list: print the caller chains above frames containing these")
+    ap.add_argument("--all", action="store_true", help="with --unnamed: every unnamed thread, idle ones too")
     ap.add_argument("--unnamed", action="store_true", help="pick the busiest threads that have no name (the title's own)")
     ap.add_argument("--raw", default="", help="also write every sample: tid, cpu flag, then frames as module+offset")
     ap.add_argument("--merge", action="store_true", help="also print one profile over all sampled threads together")
@@ -171,7 +172,7 @@ def main():
         want = [n.strip() for n in a.names.split(",") if n.strip()]
         picked = [t for _, t in busy if any(n in names[t] for n in want)]
     elif a.unnamed:
-        picked = [t for d, t in busy if d > 0 and not names[t]][: a.top]
+        picked = [t for d, t in busy if (a.all or d > 0) and not names[t]][: a.top]
     else:
         picked = [t for d, t in busy[: a.top] if d > 0]
     if not picked:

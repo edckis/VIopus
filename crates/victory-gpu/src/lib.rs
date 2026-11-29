@@ -94,6 +94,8 @@ pub mod vram;
 #[allow(dead_code)] // milestone 1 of the core rebuild: its users come with milestone 2
 mod direct;
 #[cfg(windows)]
+pub mod wc;
+#[cfg(windows)]
 mod kill;
 #[cfg(windows)]
 mod apicensus;

@@ -265,7 +265,15 @@ pub(crate) fn list_took(kind: Timed, wall: u64, noted: u64) {
 pub(crate) fn command_took(op: &str, ms: f64) {
     let us = (ms * 1e3) as u64;
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
+    // LOCAL TESTING: split by frame parity (VICTORY_TIMING_PARITY=1) to find
+    // work that runs every other frame.
+    static PARITY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let key = if *PARITY.get_or_init(|| std::env::var_os("VICTORY_TIMING_PARITY").is_some_and(|v| v == "1")) {
+        format!("{} {}", if crate::frame::current() % 2 == 0 { "[even]" } else { "[odd]" }, command_key(op))
+    } else {
+        command_key(op)
+    };
+    let e = by.get_or_insert_with(HashMap::new).entry(key).or_insert((0, 0, 0));
     e.0 += 1;
     e.1 += us;
     e.2 = e.2.max(us);

@@ -212,6 +212,9 @@ pub extern "system" fn XMemVirtualAlloc(
     // LOCAL TESTING ONLY: committed graphics memory for the write-site census.
     if !at.is_null() && kind & MEM_COMMIT != 0 && asked & 0x2000 != 0 {
         crate::census::allocated(at as usize, size, asked);
+        if asked & 0x600 != 0 && kind & MEM_COMMIT != 0 && !at.is_null() {
+            victory_gpu::wc::note(at as u64, size as u64);
+        }
     }
     at
 }
