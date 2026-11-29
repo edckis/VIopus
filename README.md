@@ -26,6 +26,8 @@ A personal fork of [VIctory](https://github.com/Marvisak/VIctory), the compatibi
 
 ## Where it stands (2026-11-28, night)
 
+**2026-11-29: play the release build.** It runs about 8% faster than the diagnostics build these numbers were measured with: 21.9 against 20.3 fps standing in clean alternating runs. `Play-VIopus.cmd` now picks it up (see *How to run*).
+
 **About 21 fps standing and 21–28 on foot in the city on this PC.** A GPU profile (Radeon GPU Profiler) changed the picture:
 
 - **The card is not the wall.** With VIctory's keep-awake shader off, the profiler calls the frame CPU-bound: the card does about 24–28 ms of real work and sits idle about 40% of the frame, waiting for submissions. (The keep-awake shader, `VICTORY_CARD_AWAKE`, makes the card look fully busy in profiles; it is still worth about +6%, so it stays on.)
@@ -130,10 +132,15 @@ The numbers mean the following:
 ## How to run
 
 1. Install Rust: the toolchain is pinned in `rust-toolchain.toml`, and `rustup` fetches it. You also need the MSVC build tools with a Windows SDK.
-2. Build the diagnostics build, which all the numbers above are of:
+2. Build the release build, the one to play with. It runs about 8% faster than the diagnostics build and uses about 1 GB less memory (2026-11-29: 21.9 against 20.3 fps standing, clean A/B):
+   ```powershell
+   cargo build --locked --release -p victory
+   ```
+   The numbers in this README before 2026-11-29 are of the diagnostics build, which the tools in `tools\` use for their measurements (frame lines, timelines, per-command timing):
    ```powershell
    cargo build --locked --profile diag -p victory --features diagnostics
    ```
+   `Play-VIopus.cmd` runs the release build when there is one, the diagnostics build otherwise.
 3. Tell VIopus where your copy of the game is. Create `local.cmd` next to this README; git ignores it:
    ```bat
    @echo off
