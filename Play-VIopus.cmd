@@ -10,9 +10,12 @@ if not defined VICTORY_GAME_DIR (
   pause
   exit /b 1
 )
-set "runner=%root%target\diag\victory.exe"
+rem The release build (no diagnostics) runs about 8% faster (2026-11-29: 21.9 vs 20.3 fps standing);
+rem the diag build is used when there is no release build.
+set "runner=%root%target\release\victory.exe"
+if not exist "%runner%" set "runner=%root%target\diag\victory.exe"
 if not exist "%runner%" (
-  echo No %runner%. Build it first: cargo build --locked --profile diag -p victory --features diagnostics
+  echo No victory.exe. Build it first: cargo build --locked --release -p victory
   pause
   exit /b 2
 )
