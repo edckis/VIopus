@@ -1216,6 +1216,11 @@ extern "system" fn copy_page_mappings(
         let mut at = b.destination;
         for r in ranges {
             let len = u64::from(r.count) * PAGE;
+            // LOCAL (re-pool) diagnostics: where low title memory is mapped again.
+            static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *LOG.get_or_init(|| std::env::var_os("VICTORY_MAP_LOG").is_some_and(|v| v == "1")) && at < 0x1_0000_0000 {
+                tracing::info!(at = format_args!("{at:#x}"), len = format_args!("{len:#x}"), kind = r.kind, source = format_args!("{:#x}", pool + u64::from(r.start) * PAGE), "map log: page mapping copied");
+            }
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
             ok &= match r.kind {

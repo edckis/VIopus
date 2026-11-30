@@ -28,6 +28,7 @@ mod crash;
 pub mod descriptor_sites;
 pub mod frame_rate;
 pub mod frames_ahead;
+pub mod tagwatch;
 #[cfg(windows)]
 pub mod page_pool;
 #[cfg(windows)]

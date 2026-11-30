@@ -1,0 +1,280 @@
+//! LOCAL TESTING ONLY (branch re-pool, never push): who writes the title's
+//! command-memory tags (`VICTORY_TAG_WATCH=1`, with `VICTORY_FRAMES_AHEAD`).
+//!
+//! The block allocators +0x4e9b480 and +0x50b8970 write a tag {next = 0,
+//! sync object, value} into the last 24 bytes of a block they give out
+//! (+0x4e9b4e2 / +0x50b89cf: `mov qword [r14], 0; mov [r14+8], rbx`). With
+//! three frames in flight such tags were found corrupted (2026-11-30), and no
+//! landing of ours touched them. Here both stores call a stub that also puts
+//! the tag's address in a ring; a thread of ours checks the tags it knows
+//! every few milliseconds, logs one that changed into what no tag holds, and
+//! sets the processor's data breakpoints (DR0/DR1) on it, DR2/DR3 on the two
+//! newest tags, on every thread; a vectored handler logs each write it
+//! catches: where it was (title offset), the thread, the stack.
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+const SITES: [usize; 2] = [0x4e9b4e2, 0x50b89cf];
+const WAS: [u8; 11] = [0x49, 0xc7, 0x06, 0x00, 0x00, 0x00, 0x00, 0x49, 0x89, 0x5e, 0x08];
+const RING: usize = 4096;
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static STUB: AtomicUsize = AtomicUsize::new(0);
+/// Hits caught by the handler: [rip, thread, dr6, address hit, value, 7 stack words].
+static HITS: [[AtomicU64; 12]; 256] = [const { [const { AtomicU64::new(0) }; 12] }; 256];
+static HIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WATCHED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `VICTORY_TAG_WATCH=1`.
+pub fn asked() -> bool {
+    std::env::var("VICTORY_TAG_WATCH").is_ok_and(|v| v.trim() == "1")
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn on_exception(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: the system passes valid pointers.
+    unsafe {
+        let record = &*(*info).ExceptionRecord;
+        let context = &mut *(*info).ContextRecord;
+        if record.ExceptionCode != 0x8000_0004u32 as i32 || context.Dr6 & 0xf == 0 {
+            return 0; // EXCEPTION_CONTINUE_SEARCH
+        }
+        let n = HIT_COUNT.fetch_add(1, Ordering::Relaxed);
+        if n < HITS.len() {
+            let h = &HITS[n];
+            let which = (context.Dr6 & 0xf).trailing_zeros() as usize;
+            let at = WATCHED[which].load(Ordering::Relaxed);
+            h[0].store(context.Rip, Ordering::Relaxed);
+            h[1].store(u64::from(windows_sys::Win32::System::Threading::GetCurrentThreadId()), Ordering::Relaxed);
+            h[2].store(context.Dr6, Ordering::Relaxed);
+            h[3].store(at, Ordering::Relaxed);
+            h[4].store(if at != 0 { std::ptr::read_volatile(at as *const u64) } else { 0 }, Ordering::Relaxed);
+            for i in 0..7 {
+                h[5 + i].store(std::ptr::read_volatile((context.Rsp as *const u64).add(i)), Ordering::Relaxed);
+            }
+        }
+        context.Dr6 = 0;
+        -1 // EXCEPTION_CONTINUE_EXECUTION
+    }
+}
+
+/// Sets DR0..DR3 (8-byte write watches; 0: off) on every thread of the
+/// process but the caller's.
+#[cfg(windows)]
+fn arm(addresses: [u64; 4]) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext, SetThreadContext};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
+        THREAD_SUSPEND_RESUME,
+    };
+    for (w, a) in WATCHED.iter().zip(addresses) {
+        w.store(a, Ordering::Relaxed);
+    }
+    let mut dr7 = 0u64;
+    for (n, a) in addresses.iter().enumerate() {
+        if *a != 0 {
+            dr7 |= 1 << (2 * n) | 1 << (16 + 4 * n) | 2 << (18 + 4 * n);
+        }
+    }
+    // SAFETY: plain Win32 calls; nothing is allocated while a thread is suspended.
+    unsafe {
+        let (pid, me) = (GetCurrentProcessId(), GetCurrentThreadId());
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut ids = Vec::with_capacity(512);
+        let mut e: THREADENTRY32 = std::mem::zeroed();
+        e.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut ok = Thread32First(snap, &mut e) != 0;
+        while ok {
+            if e.th32OwnerProcessID == pid && e.th32ThreadID != me && ids.len() < ids.capacity() {
+                ids.push(e.th32ThreadID);
+            }
+            ok = Thread32Next(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+        for id in ids {
+            let t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, id);
+            if t.is_null() {
+                continue;
+            }
+            if SuspendThread(t) != u32::MAX {
+                let mut c: CONTEXT = std::mem::zeroed();
+                c.ContextFlags = 0x0010_0010; // CONTEXT_DEBUG_REGISTERS
+                if GetThreadContext(t, &mut c) != 0 {
+                    c.Dr0 = addresses[0];
+                    c.Dr1 = addresses[1];
+                    c.Dr2 = addresses[2];
+                    c.Dr3 = addresses[3];
+                    c.Dr7 = dr7;
+                    SetThreadContext(t, &c);
+                }
+                ResumeThread(t);
+            }
+            CloseHandle(t);
+        }
+    }
+}
+
+/// Reads 16 bytes of memory that may be gone, without faulting.
+#[cfg(windows)]
+fn read16(at: u64) -> Option<[u64; 2]> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut out = [0u64; 2];
+    let mut got = 0usize;
+    // SAFETY: reads into our own buffer.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, out.as_mut_ptr().cast(), 16, &mut got) };
+    (ok != 0 && got == 16).then_some(out)
+}
+
+/// What no tag holds: a next that is not 0 and not an aligned pointer, or a
+/// sync object pointer that is not aligned or not in the heap's range.
+fn odd(next: u64, sync: u64) -> bool {
+    let bad_ptr = |p: u64| p & 7 != 0 || p < 0x1_0000 || p >> 47 != 0;
+    (next != 0 && bad_ptr(next)) || bad_ptr(sync)
+}
+
+#[cfg(windows)]
+fn watch(base: usize) {
+    let stub = STUB.load(Ordering::Relaxed);
+    let idx = (stub + 0x800) as *const AtomicU64;
+    let ring = (stub + 0x1000) as *const u64;
+    let mut seen = 0u64;
+    let mut known: std::collections::HashMap<u64, (u64, u64, std::time::Instant)> = std::collections::HashMap::new();
+    let mut fixed: [u64; 2] = [0, 0];
+    let mut newest: [u64; 2] = [0, 0];
+    let mut last_arm = std::time::Instant::now();
+    let mut hits_logged = 0;
+    let mut odd_logged = 0;
+    let started = std::time::Instant::now();
+    let rel = |p: u64| if p as usize >= base && (p as usize) < base + 0x1000_0000 { format!("title+{:#x}", p as usize - base) } else { format!("{p:#x}") };
+    eprintln!("tag watch: on (stub {stub:#x})");
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        // SAFETY: the stub's data page, ours.
+        let now = unsafe { (*idx).load(Ordering::Acquire) } & 0xffff_ffff;
+        if now - seen > RING as u64 {
+            seen = now - RING as u64;
+        }
+        while seen < now {
+            // SAFETY: inside the ring.
+            let at = unsafe { std::ptr::read_volatile(ring.add(seen as usize % RING)) };
+            seen += 1;
+            if let Some([n, s]) = read16(at) {
+                known.insert(at, (n, s, std::time::Instant::now()));
+                newest = [at, newest[0]];
+            }
+        }
+        if known.len() > 20000 {
+            known.clear();
+        }
+        let mut changed = Vec::new();
+        for (&at, &(n, s, t)) in &known {
+            match read16(at) {
+                Some([n2, s2]) if (n2, s2) != (n, s) => changed.push((at, n, s, n2, s2, t)),
+                _ => {}
+            }
+        }
+        for (at, n, s, n2, s2, t) in changed {
+            if odd(n2, s2) && !odd(n, s) {
+                if odd_logged < 40 {
+                    odd_logged += 1;
+                    eprintln!(
+                        "tag watch: tag {at:#x} went odd {:.0} ms after it was made ({:.1} s in): next {n:#x} -> {n2:#x}, sync {s:#x} -> {s2:#x}",
+                        t.elapsed().as_secs_f64() * 1000.0,
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                if fixed[0] == 0 {
+                    fixed = [at, at + 8];
+                    last_arm = std::time::Instant::now() - std::time::Duration::from_secs(1);
+                }
+            }
+            known.insert(at, (n2, s2, t));
+        }
+        if last_arm.elapsed() >= std::time::Duration::from_millis(50) {
+            arm([fixed[0], fixed[1], newest[0].wrapping_add(8) * u64::from(newest[0] != 0), newest[1].wrapping_add(8) * u64::from(newest[1] != 0)]);
+            last_arm = std::time::Instant::now();
+        }
+        let hits = HIT_COUNT.load(Ordering::Relaxed).min(HITS.len());
+        while hits_logged < hits {
+            let h: Vec<u64> = HITS[hits_logged].iter().map(|v| v.load(Ordering::Relaxed)).collect();
+            hits_logged += 1;
+            let stack: Vec<String> = h[5..].iter().map(|&p| rel(p)).collect();
+            let in_stub = (h[0] as usize).wrapping_sub(stub) < 0x100;
+            eprintln!(
+                "tag watch: write caught at {} (thread {}, dr6 {:#x}) to {:#x}, now {:#x}{}; stack {}",
+                rel(h[0]),
+                h[1],
+                h[2],
+                h[3],
+                h[4],
+                if in_stub { " (the tag stub itself)" } else { "" },
+                stack.join(" ")
+            );
+        }
+    }
+}
+
+/// Patches both tag stores of the image at `base` and starts the watch.
+///
+/// # Safety
+/// The image stays mapped and nothing of it runs yet; `near` gives memory
+/// within 2 GB of it.
+#[cfg(windows)]
+pub unsafe fn apply(base: usize, near: impl Fn(usize) -> Option<usize>) -> Result<(), &'static str> {
+    use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, FlushInstructionCache};
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    for at in SITES {
+        // SAFETY: inside the image (the caller checked its size).
+        if unsafe { std::slice::from_raw_parts((base + at) as *const u8, WAS.len()) } != WAS {
+            return Err("a tag store's bytes are not the ones expected");
+        }
+    }
+    let stub = near(0x10000).ok_or("no memory for the tag stub within 2 GB of the image")?;
+    // SAFETY: fresh memory of ours; the image as documented.
+    unsafe {
+        let mut old = 0;
+        if VirtualProtect(stub as *const _, 0x10000, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err("Windows would not make the stub executable");
+        }
+        let mut code: Vec<u8> = Vec::new();
+        code.extend_from_slice(&WAS); // the two stores
+        code.extend_from_slice(&[0x9c, 0x50, 0x51]); // pushfq; push rax; push rcx
+        code.extend_from_slice(&[0xb8, 1, 0, 0, 0]); // mov eax, 1
+        code.extend_from_slice(&[0xf0, 0x0f, 0xc1, 0x05]); // lock xadd [rip+d], eax
+        let d = (stub + 0x800) as i64 - (stub + code.len() + 4) as i64;
+        code.extend_from_slice(&(d as i32).to_le_bytes());
+        code.extend_from_slice(&[0x25, 0xff, 0x0f, 0, 0]); // and eax, 0xfff
+        code.extend_from_slice(&[0x48, 0x8d, 0x0d]); // lea rcx, [rip+d]
+        let d = (stub + 0x1000) as i64 - (stub + code.len() + 4) as i64;
+        code.extend_from_slice(&(d as i32).to_le_bytes());
+        code.extend_from_slice(&[0x4c, 0x89, 0x34, 0xc1]); // mov [rcx+rax*8], r14
+        code.extend_from_slice(&[0x59, 0x58, 0x9d, 0xc3]); // pop rcx; pop rax; popfq; ret
+        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
+        FlushInstructionCache(GetCurrentProcess(), stub as *const _, code.len());
+        for at in SITES {
+            let p = base + at;
+            let rel = (stub as i64 - (p + 5) as i64) as i32;
+            let mut site = vec![0xe8];
+            site.extend_from_slice(&rel.to_le_bytes());
+            site.extend_from_slice(&[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00]);
+            if VirtualProtect(p as *const _, site.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Err("Windows would not make the code writable");
+            }
+            std::ptr::copy_nonoverlapping(site.as_ptr(), p as *mut u8, site.len());
+            VirtualProtect(p as *const _, site.len(), old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), p as *const _, site.len());
+        }
+        BASE.store(base, Ordering::Relaxed);
+        STUB.store(stub, Ordering::Relaxed);
+        AddVectoredExceptionHandler(1, Some(on_exception));
+    }
+    std::thread::Builder::new().name("tag watch".into()).spawn(move || watch(base)).map_err(|_| "no watch thread")?;
+    Ok(())
+}

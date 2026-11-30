@@ -634,7 +634,27 @@ unsafe fn piece_at(
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
+        // LOCAL (re-pool) diagnostics: landings that change the last 24 bytes
+        // of a 128 KiB block (the title's command-memory trailers).
+        let watched = trailer_watch().then(|| {
+            let (a, b) = (title + from, title + from + n);
+            let t = (a | 0x1ffff) - 0x17;
+            (t < b && t + 24 > a).then(|| {
+                let mut was = [0u8; 24];
+                // SAFETY: a read that fails instead of faulting.
+                let ok = unsafe { crate::safecopy::copy(was.as_mut_ptr(), into.wrapping_add(t - title) as *const u8, 24) };
+                (t, was, ok)
+            })
+        }).flatten();
         let mut done = merge(take && beside.is_some());
+        if let Some((t, was, true)) = watched {
+            let mut is = [0u8; 24];
+            // SAFETY: as above.
+            if unsafe { crate::safecopy::copy(is.as_mut_ptr(), into.wrapping_add(t - title) as *const u8, 24) } && is != was {
+                let q = |b: &[u8; 24]| [0, 8, 16].map(|i| u64::from_le_bytes(b[i..i + 8].try_into().unwrap_or_default()));
+                tracing::warn!(at = format_args!("{t:#x}"), was = format_args!("{:x?}", q(&was)), is = format_args!("{:x?}", q(&is)), beside = beside.is_some(), take, "trailer watch: a landing changed a 128 KiB block's last 24 bytes");
+            }
+        }
         if !done.there && beside.is_none() {
             // Away only while the runtime changes a mapping beside it: the
             // rest of it when that is done. What is still not there then is
@@ -702,3 +722,9 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
 
 #[cfg(test)]
 mod tests;
+
+/// LOCAL (re-pool) diagnostics, `VICTORY_TRAILER_WATCH=1`: see [`piece_at`].
+fn trailer_watch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRAILER_WATCH").is_some_and(|v| v == "1"))
+}
