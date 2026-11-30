@@ -134,6 +134,65 @@ std::arch::global_asm!(
     "mov qword ptr [rax + 8], r11",
     "mov rax, r9",
     "ret",
+    ".globl victory_safe_merge3",
+    ".globl victory_safe_merge3_at",
+    ".globl victory_safe_merge3_after",
+    ".globl victory_safe_merge3_failed",
+    // As victory_safe_merge, three ways: a byte of the card's goes into
+    // title memory only where title memory still holds the third's byte (the
+    // title has not written it since it was last looked at). Where it has,
+    // the title's byte stays: it wrote after the work was sent
+    // (`VICTORY_LAND_TITLE_WINS`). The third takes the card's bytes as before.
+    "victory_safe_merge3:",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    "test r9, r9",
+    "jz 6f",
+    "vpcmpeqd ymm5, ymm5, ymm5",
+    "2:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vpcmpeqb ymm1, ymm0, ymmword ptr [r8]",
+    "vpmovmskb eax, ymm1",
+    "cmp eax, -1",
+    "je 5f",
+    "victory_safe_merge3_at:",
+    "vmovdqu ymm2, ymmword ptr [rcx]",
+    "vpcmpeqb ymm6, ymm2, ymmword ptr [r8]",
+    "vpxor ymm6, ymm6, ymm5",
+    "vpor ymm1, ymm1, ymm6",
+    "vpblendvb ymm3, ymm0, ymm2, ymm1",
+    "vpcmpeqd ymm4, ymm3, ymm2",
+    "vmovmskps eax, ymm4",
+    "xor eax, 255",
+    "jz 4f",
+    "cmp eax, 255",
+    "je 3f",
+    "vpxor ymm4, ymm4, ymm5",
+    "vpmaskmovd ymmword ptr [rcx], ymm4, ymm3",
+    "jmp 7f",
+    "3:",
+    "vmovdqu ymmword ptr [rcx], ymm3",
+    "victory_safe_merge3_after:",
+    "7:",
+    "popcnt eax, eax",
+    "add r11, rax",
+    "4:",
+    "inc r10",
+    "vmovdqu ymmword ptr [r8], ymm0",
+    "5:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jnz 2b",
+    "6:",
+    "victory_safe_merge3_failed:",
+    "vzeroupper",
+    "mov rax, qword ptr [rsp + 40]",
+    "mov qword ptr [rax], r10",
+    "mov qword ptr [rax + 8], r11",
+    "mov rax, r9",
+    "ret",
     ".globl victory_safe_changed",
     ".globl victory_safe_changed_at",
     ".globl victory_safe_changed_after",
@@ -186,6 +245,10 @@ unsafe extern "system" {
     fn victory_safe_merge_at();
     fn victory_safe_merge_after();
     fn victory_safe_merge_failed();
+    fn victory_safe_merge3(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, counts: *mut [u64; 2]) -> usize;
+    fn victory_safe_merge3_at();
+    fn victory_safe_merge3_after();
+    fn victory_safe_merge3_failed();
     fn victory_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
@@ -237,6 +300,8 @@ pub(crate) struct Merged {
 /// [`copy`]'s. The stretch lies in one page of 4 KiB of title memory. [`on`]
 /// must have been asked.
 pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool) -> Merged {
+    let wins = title_wins();
+    let merge_blocks = if wins { victory_safe_merge3 } else { victory_safe_merge };
     let mut out = Merged { there: true, ..Merged::default() };
     let mut at = 0;
     while at < len {
@@ -251,7 +316,8 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
                 if byte != held.add(at).read() {
                     out.new += 1;
                     let mut ok = copy(&mut there, title.add(at), 1);
-                    if ok && there != byte {
+                    // (`VICTORY_LAND_TITLE_WINS`: a byte the title wrote since stays.)
+                    if ok && there != byte && !(wins && there != held.add(at).read()) {
                         ok = copy(title.add(at), &byte, 1);
                         out.dwords += u64::from(ok);
                     }
@@ -276,7 +342,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
             unsafe {
                 std::ptr::copy_nonoverlapping(now.add(at), new.as_mut_ptr().add(into), n);
                 std::ptr::copy_nonoverlapping(held.add(at), old.as_mut_ptr().add(into), n);
-                let stuck = victory_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
+                let stuck = merge_blocks(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
                 out.there &= stuck == 0;
                 let from = if stuck != 0 && take { new.as_ptr() } else { old.as_ptr() };
                 std::ptr::copy_nonoverlapping(from.add(into), held.add(at), n);
@@ -285,7 +351,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         } else {
             let blocks = left / 32;
             // SAFETY: whole blocks of the stretch.
-            let stuck = unsafe { victory_safe_merge(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
+            let stuck = unsafe { merge_blocks(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
             if stuck != 0 {
                 out.there = false;
                 if take {
@@ -300,6 +366,18 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         out.dwords += counts[1];
     }
     out
+}
+
+/// `VICTORY_LAND_TITLE_WINS=1` (off by default): what the card wrote goes into
+/// title memory only where the title has not written since the bytes were
+/// last looked at ([`merge`]'s `held`). Title memory a title recycles by its
+/// own frame count (command memory the title reuses two frames on, without
+/// asking the fence) can still be written by work of an older frame when more
+/// frames are in flight: such a late landing went over what the title had
+/// written since and corrupted its lists (2026-11-30, frames ahead).
+pub(crate) fn title_wins() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_TITLE_WINS").is_some_and(|v| v == "1"))
 }
 
 /// Whether the `len` bytes at `a` and `b` differ.
@@ -417,7 +495,11 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
         return Some(victory_safe_changed_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
+    if (from..to).contains(&at) {
+        return Some(victory_safe_merge_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_merge3_at as *const () as usize, victory_safe_merge3_after as *const () as usize);
+    (from..to).contains(&at).then_some(victory_safe_merge3_failed as *const () as usize)
 }
 
 #[cfg(test)]
@@ -621,6 +703,45 @@ mod tests {
             // SAFETY: as above.
             let again = unsafe { merge(pages.0.add(from), now.as_ptr(), held.as_mut_ptr(), n, false) };
             assert_eq!(again, Merged { new: 0, dwords: 0, there: true });
+        }
+    }
+
+    /// The three-way merge (`VICTORY_LAND_TITLE_WINS`): a byte the card
+    /// changed lands only where the title has not written since; what the
+    /// title wrote stays; the held bytes take the card's.
+    #[test]
+    fn a_three_way_merge_keeps_what_the_title_wrote_since() {
+        let pages = Pages::new(1 << 12);
+        let mut seed = 7u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..2000u32 {
+            let blocks = 1 + random() as usize % 8;
+            let n = blocks * 32;
+            let was: Vec<u8> = (0..n).map(|_| random() as u8).collect();
+            let (mut now, mut title, mut held) = (was.clone(), was.clone(), was.clone());
+            for _ in 0..random() % 16 {
+                now[random() as usize % n] = random() as u8;
+                title[random() as usize % n] = random() as u8;
+            }
+            let mut counts = [0u64; 2];
+            // SAFETY: inside the allocation and the vectors.
+            let stuck = unsafe {
+                std::ptr::copy_nonoverlapping(title.as_ptr(), pages.0, n);
+                victory_safe_merge3(pages.0, now.as_ptr(), held.as_mut_ptr(), blocks, &mut counts)
+            };
+            assert_eq!(stuck, 0);
+            // SAFETY: inside the allocation.
+            let there = unsafe { std::slice::from_raw_parts(pages.0, n) };
+            for i in 0..n {
+                let lands = now[i] != was[i] && title[i] == was[i];
+                assert_eq!(there[i], if lands { now[i] } else { title[i] }, "round {round} byte {i}");
+            }
+            assert_eq!(held, now, "round {round}");
         }
     }
 

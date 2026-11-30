@@ -28,10 +28,32 @@ const EDITS: [(usize, &[u8], &[u8]); 5] = [
 
 static RING: AtomicUsize = AtomicUsize::new(0);
 
-/// `VICTORY_FRAMES_AHEAD=1`: the patch is wanted.
+/// `VICTORY_FRAMES_AHEAD=1`: the patch is wanted (`2`: and the command-memory
+/// fence poll waits, [`POLL`]).
 pub fn asked() -> bool {
-    std::env::var("VICTORY_FRAMES_AHEAD").is_ok_and(|v| v.trim() == "1")
+    std::env::var("VICTORY_FRAMES_AHEAD").is_ok_and(|v| v.trim() == "1" || v.trim() == "2")
 }
+
+/// `VICTORY_FRAMES_AHEAD=2`.
+fn poll_waits() -> bool {
+    std::env::var("VICTORY_FRAMES_AHEAD").is_ok_and(|v| v.trim() == "2")
+}
+
+/// The title's command-memory fence poll (+0x4e9b530, called by the block
+/// allocators +0x4e9b480 and +0x50b8970 before a block is given out again):
+/// it reads the fence (`GetCompletedValue`, vtable +0x40) only to look for
+/// a lost device and then marks the block's tag done, trusting its two-frame
+/// rhythm. With three frames in flight the card still ran an older frame's
+/// work in a block given out again (2026-11-30: its tags corrupted, bits
+/// set by the card). `2` makes it wait: `mov rcx,[rsi]; mov rax,[rcx]; call
+/// [rax+0x40]; mov ecx,eax; call +0x4e9b660` (16 bytes) becomes a call to a
+/// stub that, when the value is short of the tag's (ebx; as the title
+/// compares, 32-bit difference), waits as the layer can (SetEventOnCompletion
+/// without an event), then goes on the same.
+const POLL: usize = 0x4e9b575;
+const POLL_WAS: [u8; 16] = [0x48, 0x8b, 0x0e, 0x48, 0x8b, 0x01, 0xff, 0x50, 0x40, 0x89, 0xc1, 0xe8, 0xdb, 0x00, 0x00, 0x00];
+/// The title's lost-device check the poll went on to.
+const POLL_CHECK: usize = 0x4e9b660;
 
 /// Where the ring of four is (0 before [`apply`]).
 pub fn ring() -> usize {
@@ -79,6 +101,13 @@ pub unsafe fn apply(base: usize, size: usize) -> Result<(), &'static str> {
             return Err("the frame sync's bytes are not the ones expected (another build?)");
         }
     }
+    if poll_waits() {
+        // SAFETY: inside the image (checked above).
+        let code = unsafe { std::slice::from_raw_parts((base + POLL) as *const u8, POLL_WAS.len()) };
+        if code != POLL_WAS {
+            return Err("the command-memory fence poll's bytes are not the ones expected");
+        }
+    }
     // SAFETY: as documented; nothing runs yet.
     unsafe {
         let ring = near(base, size).ok_or("no memory for the ring within 2 GB of the image")?;
@@ -97,6 +126,52 @@ pub unsafe fn apply(base: usize, size: usize) -> Result<(), &'static str> {
             VirtualProtect(p as *const _, bytes.len(), old, &mut old);
         }
         FlushInstructionCache(GetCurrentProcess(), (base + FUNC) as *const _, 0x130);
+        if poll_waits() {
+            let stub = near(base, size).ok_or("no memory for the poll stub within 2 GB of the image")?;
+            let mut old = 0;
+            if VirtualProtect(stub as *const _, 4096, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Err("Windows would not make the stub executable");
+            }
+            let mut code: Vec<u8> = vec![
+                0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28
+                0x48, 0x8b, 0x0e, // mov rcx, [rsi]
+                0x48, 0x8b, 0x01, // mov rax, [rcx]
+                0xff, 0x50, 0x40, // call [rax+0x40] (GetCompletedValue)
+                0x89, 0xd9, // mov ecx, ebx
+                0x29, 0xc1, // sub ecx, eax
+                0x85, 0xc9, // test ecx, ecx
+                0x7e, 0x17, // jle done (+23)
+                // Not reached: the layer's blocking wait (SetEventOnCompletion
+                // with no event sends and settles what it holds; returns at
+                // once if the signal is not sent yet).
+                0x48, 0x8b, 0x0e, // mov rcx, [rsi]
+                0x48, 0x8b, 0x01, // mov rax, [rcx]
+                0x89, 0xda, // mov edx, ebx
+                0x45, 0x31, 0xc0, // xor r8d, r8d
+                0xff, 0x50, 0x48, // call [rax+0x48]
+                0x48, 0x8b, 0x0e, // mov rcx, [rsi]
+                0x48, 0x8b, 0x01, // mov rax, [rcx]
+                0xff, 0x50, 0x40, // call [rax+0x40]
+                0x48, 0x83, 0xc4, 0x28, // done: add rsp, 0x28
+                0x89, 0xc1, // mov ecx, eax
+                0xe9, // jmp the title's check (rel32 below)
+            ];
+            let rel = ((base + POLL_CHECK) as i64 - (stub + code.len() + 4) as i64) as i32;
+            code.extend_from_slice(&rel.to_le_bytes());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
+            let call = ((stub as i64) - (base + POLL + 5) as i64) as i32;
+            let mut site = vec![0xe8];
+            site.extend_from_slice(&call.to_le_bytes());
+            site.extend_from_slice(&[0x0f, 0x1f, 0x44, 0x00, 0x00, 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00]);
+            let p = base + POLL;
+            if VirtualProtect(p as *const _, site.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Err("Windows would not make the code writable");
+            }
+            std::ptr::copy_nonoverlapping(site.as_ptr(), p as *mut u8, site.len());
+            VirtualProtect(p as *const _, site.len(), old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), p as *const _, site.len());
+            FlushInstructionCache(GetCurrentProcess(), stub as *const _, code.len());
+        }
     }
     Ok(())
 }
