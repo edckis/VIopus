@@ -34,6 +34,18 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 pub use victory_gpu::port_descriptors;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
+
+/// Whether a module here serves `dll`'s exports by passing them on to the
+/// title's own DLL, which must then still be mapped (the ray-tracing
+/// structure builder under `VICTORY_BVH_LOG=1`).
+pub fn wraps_title_dll(dll: &str) -> bool {
+    #[cfg(windows)]
+    if dll.eq_ignore_ascii_case("XboxBvhBuilder.dll") && modules::bvh_builder::serving() {
+        return true;
+    }
+    let _ = dll;
+    false
+}
 use victory_pe::ImportSymbol;
 
 /// Resolves a title's imports against our runtime and the host.

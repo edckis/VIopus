@@ -3703,6 +3703,80 @@ mod tests {
         }
     }
 
+    /// A list is recorded while a resident title texture is clean. Only then
+    /// does the title change it. The first use on the GPU must see the change.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a real D3D12 device"]
+    fn texture_changed_after_recording_reaches_same_submission() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let host = crate::host::host().expect("requires a real D3D12 host");
+        let null = std::ptr::null();
+        let desc = texture(4, 4, 28, 1);
+        let mut image = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0x400, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        let (data, _) = texture_memory(image).unwrap();
+        let size = footprint(&desc).unwrap().size as usize;
+        let write = |byte| {
+            crate::watch::writing(data as usize, size);
+            // SAFETY: this test owns the whole mapped title texture.
+            unsafe { std::ptr::write_bytes(data.cast_mut(), byte, size) };
+            crate::watch::wrote(data as usize, size);
+        };
+        write(0x36);
+        let texture = host_resource(image).unwrap();
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let rb_desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 1024, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut rb = None;
+        // SAFETY: plain D3D12 buffer descriptors.
+        unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap() };
+        let rb: ID3D12Resource = rb.unwrap();
+        let record = || {
+            let list = host.new_list().unwrap();
+            crate::texture::upload(&list, image, texture);
+            crate::list::ensure_state(&list, image, 0x800);
+            // SAFETY: open command list; both resources outlive its execution.
+            unsafe {
+                let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+                let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&rb),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: 4, Height: 4, Depth: 1, RowPitch: 256 } } } };
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
+            list.close();
+            list
+        };
+        let read = || {
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: execute() has waited for the copy; read only useful row bytes.
+            unsafe {
+                rb.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 1024 }), Some(&mut ptr)).unwrap();
+                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), 1024);
+                let pixels: Vec<_> = (0..4).flat_map(|row| bytes[row*256..row*256+16].iter().copied()).collect();
+                rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                pixels
+            }
+        };
+        for _ in 0..4 {
+            host.execute(&[&record()]);
+            if crate::texture::staged_state(image) == Some((true, false)) { break; }
+        }
+        assert_eq!(read(), vec![0x36; 64], "initial upload");
+        assert_eq!(crate::texture::staged_state(image), Some((true, false)), "list must see a clean texture at record time");
+        let already_recorded = record();
+        write(0xb9);
+        host.execute(&[&already_recorded]);
+        let pixels = read();
+        assert_eq!(pixels[0], 0xb9, "stale texel on the first submission after the title write");
+        assert!(pixels.iter().all(|&x| x == 0xb9));
+        drop(already_recorded);
+        slot::<Release>(image, 0x10)(image);
+    }
+
     /// A 4x4 texture filled from a title buffer through our list and queue,
     /// then read back from the host GPU.
     #[cfg(windows)]

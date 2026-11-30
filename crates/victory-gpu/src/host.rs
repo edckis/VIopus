@@ -379,7 +379,7 @@ static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// for five minutes with 12 GiB of the PC's memory free, and 1 GiB of
 /// scratch chunks.
 /// Whether a list always has a view heap and a sampler heap bound, ours of
-/// one slot for one the title did not set (, from
+/// one slot for one the title did not set (`VICTORY_FALLBACK_HEAPS=1`, from
 /// codec-d/cool_fox 641835a4; off by default).
 pub(crate) fn fallback_heaps() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3850,6 +3850,8 @@ fn late_line(frames: f64) {
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
+    crate::hwrt::line(frames);
+    crate::hwcopy::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);

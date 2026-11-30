@@ -28,7 +28,7 @@ developer or publisher.
   ([victory-amd](https://github.com/myokex/victory-amd), commit `c6dc4d8`), which
   adapts pull request #115 here by Spexivus, its correction by joroyt and a part of
   VIctory #1122 by tightfall. The read-beside fix for kernel reads into title
-  memory is by **Joshua Odom** (commit `10ea38e` of the same fork family). Both
+  memory is from commit `10ea38e` of the same fork family. Both
   are carried here unchanged apart from one merge conflict.
 - This fork's changes were developed with [Claude Code](https://claude.com/claude-code).
 
@@ -279,6 +279,20 @@ title's window has focus:
 | Q / E, Z / C | shoulders, triggers |
 | F / H | stick clicks |
 | Esc, Tab | Menu, View |
+
+Set `VICTORY_PC_CONTROLS=1` for keyboard and mouse: the keys above stay as
+they are, the left mouse button pulls the right trigger and the right mouse
+button the left one (as well as C and Z), and the mouse turns the right stick
+together with I J K L. The cursor is hidden and held in the window while it
+is in front; F1 frees it and takes it back, Alt+Tab frees it, and a click
+in the window takes it back (that click pulls no trigger). Press F1 before
+dragging or resizing the window with the mouse. With the system's mouse
+buttons swapped, the primary button counts as the left one. To rebind, edit
+`input.ini` beside the title's `saves` folder (it is written with the
+defaults on the first run); what the file leaves out keeps its default, a
+file with a line that is not understood is ignored with a warning in the
+log, and deleting it brings the defaults back. A pad works alongside, as
+without the switch.
 
 ## Commands
 

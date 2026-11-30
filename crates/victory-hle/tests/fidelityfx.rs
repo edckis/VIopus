@@ -287,7 +287,15 @@ fn the_titles_upscaler_runs_on_the_host() {
     let output = [3840u32, 2160];
     let at = |size: [u32; 2], format, flags| make(texture(size[0].into(), size[1], format, flags));
     let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    let color = at(render, DXGI_FORMAT_R16G16B16A16_FLOAT, target);
+    // Request the title's packed HDR target; on adapters without render-target
+    // support for it the renderer allocates an FP16 stand-in. Keep output FP16
+    // so both cases use exactly the same fenced readback and pixel assertions.
+    let (color_dxgi, color_ffx) = if std::env::var("VICTORY_FSR_TEST_RGB9_INPUT").as_deref() == Ok("1") {
+        (DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 29)
+    } else {
+        (DXGI_FORMAT_R16G16B16A16_FLOAT, 4)
+    };
+    let color = at(render, color_dxgi, target);
     let depth = at(
         render,
         DXGI_FORMAT_D32_FLOAT,
@@ -450,7 +458,7 @@ fn the_titles_upscaler_runs_on_the_host() {
         header: header(0x1_0001),
         list,
         resources: [
-            described(color, 4, render, 0, 0xc),
+            described(color, color_ffx, render, 0, 0xc),
             described(depth, 28, render, 4, 0xc),
             described(motion, 18, render, 0, 0xc),
             none,

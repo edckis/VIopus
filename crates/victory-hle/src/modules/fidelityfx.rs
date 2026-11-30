@@ -11,7 +11,8 @@
 //! title's command list and resources (their host list and host copies, in
 //! the states the title gives, see `victory_gpu::external`). The rest passes
 //! through unchanged: sizes, flags, jitter, motion-vector scale, camera
-//! values, the resource descriptions, the context. Only the upscaler: other
+//! values and the context. Resource formats describe the actual host backing.
+//! Only the upscaler: other
 //! effects (frame generation) are refused.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
@@ -25,6 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_gpu::object::Object;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
 use windows::core::Interface;
 
 use crate::{HleModule, hle_export};
@@ -668,6 +670,7 @@ fn record_dispatch(
             );
             return PARAMETER;
         };
+        // SAFETY: the list owns this live resource throughout the dispatch.
         let desc = unsafe { texture.GetDesc() };
         backing_extents[index] = Some((desc.Width, desc.Height));
         let needed = minimum_extent(
@@ -686,6 +689,13 @@ fn record_dispatch(
                 "FidelityFX resource cannot cover the active dispatch rectangle"
             );
             return PARAMETER;
+        }
+        // target_format(67) uses FP16 on adapters that cannot render to RGB9E5.
+        // The provider creates views from the FfxApiSurfaceFormat, not the guest DXGI enum.
+        const FFX_RGB9E5: u32 = 29;
+        const FFX_RGBA16_FLOAT: u32 = 4;
+        if r.description[1] == FFX_RGB9E5 && desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            r.description[1] = FFX_RGBA16_FLOAT;
         }
         r.resource = texture.as_raw();
         textures.push(texture);

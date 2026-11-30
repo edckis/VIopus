@@ -69,3 +69,13 @@ pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
     });
     out
 }
+
+/// Runs `f` with a list that has its host side as the title's calls so far
+/// left it: the title list `list` itself if it records on the host at its
+/// calls, else (`VICTORY_THIN`) the list of ours behind its current
+/// position. For what is recorded into a title list outside its methods
+/// (the hardware ray-tracing copies, `VICTORY_HWRT`). `None` if `list` has
+/// neither.
+pub(crate) fn on_host_list<R>(list: This, f: impl FnOnce(This) -> R) -> Option<R> {
+    crate::list::thin::for_external(list).map(f)
+}

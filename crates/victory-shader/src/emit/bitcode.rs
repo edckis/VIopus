@@ -497,6 +497,15 @@ impl Module {
         self.insts[i as usize].op = Op::Phi(incoming);
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
+        // A block ends once: ending it again drops the blocks its first end
+        // led to, and the values made there.
+        debug_assert!(self.blocks[block].term.is_none(), "block {block} ended twice");
+        self.blocks[block].term = Some(t);
+    }
+    /// Ends a block again on purpose: for tests that build on a block a
+    /// helper already ended.
+    #[cfg(test)]
+    pub fn reterminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
 

@@ -46,9 +46,9 @@ enum NodeAt {
     Buffer { handle: V, byte: V },
     /// In title memory: the raw view of the host copy holding the node's
     /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
-    /// the node's address, for the second half of a 128-byte node, and
-    /// whether there is a copy.
-    Memory { handle: V, byte: V, low: V, high: V, mapped: V },
+    /// the node's address, for the second half of a 128-byte node,
+    /// whether there is a copy, and the heap slot of the copy's view.
+    Memory { handle: V, byte: V, low: V, high: V, mapped: V, slot: V },
 }
 
 /// The ray operands, as floats.
@@ -78,6 +78,12 @@ impl<'a> Lower<'a> {
         };
         if *a16 || *d16 || *tfe || *lwe || *dmask != 0xf {
             return Err("a ray-tracing node test with 16-bit operands or a partial result");
+        }
+        if let Fields::Image { cache, .. } = &inst.fields
+            && cache.glc
+            && inst.name() == "image_bvh_intersect_ray"
+        {
+            return self.bvh_rayquery(inst, b, i);
         }
         let wide = inst.name() == "image_bvh64_intersect_ray";
         // Operand VGPRs in order: the node pointer (two dwords in the
@@ -164,8 +170,9 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
+                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, guard);
                 NodeAt::Memory {
+                    slot,
                     handle,
                     byte,
                     low,
@@ -174,8 +181,71 @@ impl<'a> Lower<'a> {
                 }
             }
         };
-        let zero = self.s.m.i32(0);
-        let gate = self.begin_guarded(guard);
+        // A walk past its limit ([`Lower::walk_over`]): the test is not
+        // made; no child of a box is entered, no triangle hit, so the walk
+        // empties its stack and ends with what it found.
+        let over = self.walk_over(b);
+        let c = self.cur;
+        let (k4o, k6o) = (self.s.m.i32(4), self.s.m.i32(6));
+        let pair_o = self.s.m.bin(c, Bin::And, pointer, k6o);
+        let box_o = self.s.m.cmp(c, pred::EQ, pair_o, k4o);
+        let outside: Vec<V> = (0..4)
+            .map(|k| {
+                let none = self.s.m.i32(bvh::NONE);
+                let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+                self.s.m.select(c, box_o, none, miss)
+            })
+            .collect();
+        let gate_on = match (guard, over) {
+            (g, None) => g,
+            (g, Some(over)) => {
+                let on = self.s.m.bool(true);
+                let go = self.s.m.bin(c, Bin::Xor, over, on);
+                Some(match g {
+                    Some(g) => self.s.m.bin(c, Bin::And, g, go),
+                    None => go,
+                })
+            }
+        };
+        let gate = self.begin_guarded(gate_on);
+        // Lanes whose nodes are in one copy go together, once per copy, as
+        // the console's own waterfalls do: with the copy's view known to be
+        // the wave's, the host reads its descriptor once for all the node's
+        // loads. Given the view per lane, it read the descriptor again
+        // around every load, in a loop of its own each (most of a trace's
+        // time on the card); the nodes of a structure are mostly in one copy.
+        let mut at = at;
+        // (Not in pixel shaders: helper lanes may take no part in wave
+        // operations; see [`Lower::memory_waterfall`].)
+        // The loop holds the test: each round the lanes still in it whose
+        // node is in the first one's copy are tested and leave at the latch.
+        // (It first left to the test from its header: the host then ran the
+        // test once, after the loop, for all lanes, with the first lane's
+        // view, and a ray whose node lay in another copy read that copy at
+        // its own offset. See [`Lower::memory_waterfall`].)
+        let waterfall = if let (NodeAt::Memory { slot, low, high, byte, mapped, .. }, false, true) = (at, self.s.pixel, crate::emit::memory_waterfall()) {
+            let (header, body, latch) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+            let c = self.cur;
+            self.s.m.terminate(c, Term::Br(header));
+            self.s.flags |= flags::WAVE_OPS;
+            let i32t = self.s.t.i32;
+            let first = self.s.op(header, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[slot]);
+            let mine = self.s.m.cmp(header, pred::EQ, slot, first);
+            self.s.m.terminate(header, Term::CondBr(mine, body, latch));
+            self.cur = body;
+            let handle = self.bvh_handle(first, false);
+            at = NodeAt::Memory {
+                slot: first,
+                handle,
+                byte,
+                low,
+                high,
+                mapped,
+            };
+            Some((header, latch, mine))
+        } else {
+            None
+        };
         let head = self.cur;
         let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
@@ -214,7 +284,20 @@ impl<'a> Lower<'a> {
                     (other[k], leaf_block),
                 ],
             );
-            results.push((phi, zero));
+            results.push((phi, outside[k]));
+        }
+        if let Some((header, latch, mine)) = waterfall {
+            // Out of the loop at its latch, with each lane's results.
+            let exit = self.s.m.new_block();
+            let end = self.cur;
+            self.s.m.terminate(end, Term::Br(latch));
+            for r in &mut results {
+                let (phi, none) = (self.s.m.phi(latch, i32t), self.s.m.undef(i32t));
+                self.s.m.set_phi(phi, vec![(r.0, end), (none, header)]);
+                r.0 = phi;
+            }
+            self.s.m.terminate(latch, Term::CondBr(mine, exit, header));
+            self.cur = exit;
         }
         let results = self.end_guarded(gate, &results);
         for (k, &r) in results.iter().enumerate() {
@@ -227,7 +310,7 @@ impl<'a> Lower<'a> {
     /// host copy holding the address and the byte in that view
     /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
     /// is left for the host to fetch, for lanes that run).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V) {
+    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V, V) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -244,35 +327,74 @@ impl<'a> Lower<'a> {
             let inside = self.s.m.bin(c, Bin::And, in_low, in_high);
             let outside = self.s.m.i32(0xffff_ff00);
             let at = self.s.m.select(c, inside, at, outside);
-            return (handle, at, inside);
+            return (handle, at, inside, slot);
         }
-        let (handle, byte) = self.memory(low, high, guard, false);
+        let (slot, byte) = self.memory_slot(low, high, guard, false);
         let mapped = self.page_there.expect("memory says");
-        (handle, byte, mapped)
+        let handle = self.memory_handle(slot);
+        (handle, byte, mapped, slot)
     }
 
-    /// The second 64 bytes of a 128-byte node: in a page, and in a copy, of
-    /// their own maybe. Goes on in another block.
-    fn bvh_second_half(&mut self, at: NodeAt) -> NodeAt {
-        match at {
-            NodeAt::Buffer { handle, byte } => {
-                let size = self.s.m.i32(64);
-                let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
-                NodeAt::Buffer { handle, byte }
-            }
-            NodeAt::Memory { low, high, .. } => {
-                let (low, high) = self.address_plus(low, high, 64);
-                // Every lane in this block runs the instruction.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
-                NodeAt::Memory {
-                    handle,
-                    byte,
-                    low,
-                    high,
-                    mapped,
-                }
-            }
+    /// The view at heap slot `slot` of title memory ([`Lower::memory_handle_at`]).
+    fn bvh_handle(&mut self, slot: V, nonuniform: bool) -> V {
+        #[cfg(test)]
+        if TEST_MEMORY.get().is_some() {
+            return self.s.heap_handle(self.cur, slot, false, false, (11, 0));
         }
+        self.memory_handle_at(slot, nonuniform)
+    }
+
+    /// The 12 dwords of boxes of the second 64 bytes of a 128-byte node,
+    /// and whether their page has a copy. For a node in title memory: in
+    /// the same view 64 bytes on, but for a node in the last 64 bytes of its
+    /// page, whose second half is in the next page, looked up
+    /// ([`Lower::memory`]) and read with a view per lane. Goes on in
+    /// another block.
+    fn bvh_second_half(&mut self, at: NodeAt) -> (Vec<V>, Option<V>) {
+        let NodeAt::Memory { low, high, byte, mapped, handle, slot } = at else {
+            let NodeAt::Buffer { handle, byte } = at else { unreachable!() };
+            let size = self.s.m.i32(64);
+            let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
+            return (self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 12), None);
+        };
+        let head = self.cur;
+        let (edge, k64) = (self.s.m.i32(0xFFC0), self.s.m.i32(64));
+        let bits = self.s.m.bin(head, Bin::And, low, edge);
+        let crosses = self.s.m.cmp(head, pred::EQ, bits, edge);
+        let (look, same, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(crosses, look, same));
+        self.cur = same;
+        let near = self.s.m.bin(same, Bin::Add, byte, k64);
+        let here = NodeAt::Memory { low, high, byte: near, mapped, handle, slot };
+        let near_words = self.bvh_node_words(here, None, 0, 12);
+        let same_end = self.cur;
+        self.s.m.terminate(same_end, Term::Br(join));
+        self.cur = look;
+        let (next_low, next_high) = self.address_plus(low, high, 64);
+        let (_, next_byte, next_mapped, next_slot) = self.bvh_memory(next_low, next_high, None);
+        let next_handle = self.bvh_handle(next_slot, true);
+        let next = NodeAt::Memory {
+            low: next_low,
+            high: next_high,
+            byte: next_byte,
+            mapped: next_mapped,
+            handle: next_handle,
+            slot: next_slot,
+        };
+        let far_words = self.bvh_node_words(next, None, 0, 12);
+        let look_end = self.cur;
+        self.s.m.terminate(look_end, Term::Br(join));
+        self.cur = join;
+        let (i32t, i1t) = (self.s.t.i32, self.s.m.type_of(mapped));
+        let mut words = Vec::with_capacity(12);
+        for (&far, &near) in far_words.iter().zip(&near_words) {
+            let p = self.s.m.phi(join, i32t);
+            self.s.m.set_phi(p, vec![(far, look_end), (near, same_end)]);
+            words.push(p);
+        }
+        let there = self.s.m.phi(join, i1t);
+        self.s.m.set_phi(there, vec![(next_mapped, look_end), (mapped, same_end)]);
+        (words, Some(there))
     }
 
     /// `count` dwords of 64 bytes of a node from their byte `base` + `offset`
@@ -286,13 +408,61 @@ impl<'a> Lower<'a> {
         for start in (0..count).step_by(4) {
             let n = (count - start).min(4);
             let node_byte = offset + 4 * start;
-            let mut byte = start_byte;
             let c = self.cur;
-            if let Some(b) = base {
-                byte = self.s.m.bin(c, Bin::Add, byte, b);
+            // A node lies on 64 bytes in its copy (a copy holds whole
+            // 64 KiB pages from a buffer's start, which is on 64 KiB): four
+            // dwords at a multiple of 16 from its start are read as one
+            // 16-byte load. The host's translation of raw loads makes one
+            // vector load only of an offset it sees is a multiple of 16
+            // (`(x << 4) + 16k`); anything else is read dword by dword.
+            // A node lies on 64 bytes in its copy when the copy begins on
+            // 16 bytes, as a copy of whole 64 KiB pages from a buffer's start
+            // does: four dwords at a multiple of 16 from its start are then
+            // read as one 16-byte load. The host's translation of raw loads
+            // makes one vector load only of an offset it sees is a multiple of
+            // 16 (`(x << 4) + 16k`). A copy that begins elsewhere (a window
+            // over part of a buffer) puts the node off 16: those lanes read
+            // dword by dword (rounding the byte down read the wrong bytes).
+            if base.is_none() && n == 4 && node_byte.is_multiple_of(16) {
+                let k15 = self.s.m.i32(15);
+                let low = self.s.m.bin(c, Bin::And, start_byte, k15);
+                let zero = self.s.m.i32(0);
+                let aligned = self.s.m.cmp(c, pred::EQ, low, zero);
+                let (fast, slow, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(c, Term::CondBr(aligned, fast, slow));
+                let k4 = self.s.m.i32(4);
+                let units = self.s.m.bin(fast, Bin::LShr, start_byte, k4);
+                let mut byte = self.s.m.bin(fast, Bin::Shl, units, k4);
+                if node_byte != 0 {
+                    let k = self.s.m.i32(node_byte);
+                    byte = self.s.m.bin(fast, Bin::Add, byte, k);
+                }
+                let sixteen = self.s.m.i32(16);
+                let mask = self.s.m.i8(0xF);
+                let rf = self.s.op(fast, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[handle, byte, undef, mask, sixteen]);
+                self.s.m.terminate(fast, Term::Br(join));
+                let k = self.s.m.i32(node_byte);
+                let sbyte = self.s.m.bin(slow, Bin::Add, start_byte, k);
+                let rs = self.s.op(slow, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[handle, sbyte, undef, mask, align]);
+                self.s.m.terminate(slow, Term::Br(join));
+                self.cur = join;
+                let f32t = self.s.t.f32;
+                for k in 0..4 {
+                    let (a, b) = (self.s.m.extract(fast, rf, k), self.s.m.extract(slow, rs, k));
+                    let phi = self.s.m.phi(join, f32t);
+                    self.s.m.set_phi(phi, vec![(a, fast), (b, slow)]);
+                    out.push(self.as_int(phi));
+                }
+                continue;
             }
-            let k = self.s.m.i32(node_byte);
-            let byte = self.s.m.bin(c, Bin::Add, byte, k);
+            let (byte, align) = {
+                let mut byte = start_byte;
+                if let Some(b) = base {
+                    byte = self.s.m.bin(c, Bin::Add, byte, b);
+                }
+                let k = self.s.m.i32(node_byte);
+                (self.s.m.bin(c, Bin::Add, byte, k), align)
+            };
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -333,8 +503,10 @@ impl<'a> Lower<'a> {
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
-        let head = self.cur;
+        // The read goes on in blocks of its own: the test starts where it
+        // ends.
         let children = self.bvh_node_words(at, None, 0, 4);
+        let head = self.cur;
         let k5 = self.s.m.i32(5);
         let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
         let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
@@ -346,8 +518,8 @@ impl<'a> Lower<'a> {
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
         let mut words = self.bvh_node_words(at, None, 16, 12);
-        let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
+        let (more, second_there) = self.bvh_second_half(at);
+        words.extend(more);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         // (The look for the second half goes on in another block.)
         let wide_block = self.cur;
@@ -356,6 +528,7 @@ impl<'a> Lower<'a> {
         // of a dword first.
         self.cur = half_block;
         let words = self.bvh_node_words(at, None, 16, 12);
+        let half_block = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::with_capacity(24);
         for n in 0..24 {
@@ -378,8 +551,8 @@ impl<'a> Lower<'a> {
         // A page that is not there reads zeros, which are a child and a box:
         // no child of it is hit. (The last two boxes of a 128-byte node are in
         // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+        let there = match (at, second_there) {
+            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
                 let i1t = self.s.m.type_of(first);
                 let mapped = self.s.m.phi(join, i1t);
                 self.s
@@ -465,12 +638,16 @@ impl<'a> Lower<'a> {
     /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
     /// four result dwords, made in the current block.
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
-        let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        // The whole node in four 16-byte loads ([`Self::bvh_node_words`]):
+        // five vertices of three floats, then the ids in dword 15. The
+        // vertices a triangle names are picked from them, not read again.
+        let node = self.bvh_node_words(at, None, 0, 16);
+        let c = self.cur;
         // The triangle's byte of the dword at byte 60: which of its
         // vertices barycentric I and J weigh.
-        let id = self.bvh_node_words(at, None, 60, 1)[0];
-        let (k2, k3, k12, k15) = (k(self, 2), k(self, 3), k(self, 12), k(self, 15));
+        let id = node[15];
+        let (k2, k3, k15) = (k(self, 2), k(self, 3), k(self, 15));
         let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
         let id = self.s.m.bin(c, Bin::LShr, id, shift);
         let i = self.s.m.bin(c, Bin::And, id, k3);
@@ -495,8 +672,22 @@ impl<'a> Lower<'a> {
             let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
             let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
             let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
-            let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
-            let words = self.bvh_node_words(at, Some(byte), 0, 3);
+            // Vertex 0 unless another of the five: the maps name 0-4 only.
+            let picks: Vec<V> = (1..5u32)
+                .map(|v| {
+                    let kv = self.s.m.i32(v);
+                    self.s.m.cmp(c, pred::EQ, vertex, kv)
+                })
+                .collect();
+            let words: Vec<V> = (0..3usize)
+                .map(|a| {
+                    let mut w = node[a];
+                    for (v, &is) in picks.iter().enumerate() {
+                        w = self.s.m.select(c, is, node[3 * (v + 1) + a], w);
+                    }
+                    w
+                })
+                .collect();
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
                 .map(|a| {
@@ -595,5 +786,170 @@ impl<'a> Lower<'a> {
             let f = self.s.m.select(c, hit, out[n], miss[n]);
             self.as_int(f)
         })
+    }
+}
+
+
+impl<'a> Lower<'a> {
+    /// A whole walk of the title's ray-tracing structures with `RayQuery`
+    /// against the host's PC copies (`VICTORY_HWRT=2`): the instruction the
+    /// hardware ray-tracing patch (`crate::ir::hwrt_patch`) puts before a
+    /// program's walk, an `image_bvh_intersect_ray` with `glc` set, which
+    /// the console never uses. Its operands, as the patch sets them:
+    ///
+    /// - addresses: the ray's least distance, its extent (most), origin x y
+    ///   z, direction x y z, then three not read;
+    /// - descriptor dwords: the top level's address in 256-byte units, low
+    ///   and high, the ray flags, the instance mask;
+    /// - results: 1 where the ray hit something (0: not), the committed
+    ///   distance (the extent where it hit nothing), 1 where the walk was
+    ///   made here (0: the top level has no PC copy among the host's, and
+    ///   the program's own walk is to run), 0.
+    ///
+    /// The top level is the one of the host's [`SLOT_RTAS`] slots whose
+    /// address ([`USER_RTAS`]) is the ray's.
+    fn bvh_rayquery(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        use crate::emit::{RTAS_SLOTS, SLOT_RTAS, USER_RTAS};
+        use crate::native::RootType;
+        let Fields::Image { data, addr, rsrc, .. } = &inst.fields else { unreachable!() };
+        let mut regs = Vec::new();
+        for a in addr {
+            if let Operand::Vector { reg, dwords } = *a {
+                regs.extend((0..dwords).map(|k| reg + k));
+            }
+        }
+        if regs.len() != 11 {
+            return Err("a traced ray's operands");
+        }
+        let Operand::Vector { reg: dst, .. } = *data else {
+            return Err("a traced ray's result");
+        };
+        let Operand::Scalar { code, .. } = *rsrc else {
+            return Err("a traced ray's top level not in SGPRs");
+        };
+        let guard = self.guard(b, i)?;
+        let mut f = Vec::with_capacity(8);
+        for &r in &regs[..8] {
+            let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;
+            let x = self.i32_of(v)?;
+            f.push(self.as_float(x));
+        }
+        let mut words = [None; 4];
+        for (k, w) in words.iter_mut().enumerate() {
+            let v = inst.read(Reg::S(code + k as u8)).ok_or("an unread operand")?;
+            *w = Some(self.i32_of(v)?);
+        }
+        let [Some(low), Some(high), Some(ray_flags), Some(mask)] = words else { unreachable!() };
+        let (tmin, tmax) = (f[0], f[1]);
+        let (origin, direction) = ([f[2], f[3], f[4]], [f[5], f[6], f[7]]);
+        // Which slot holds this top level.
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let mut matched = Vec::new();
+        let mut handled = self.s.m.bool(false);
+        for k in 0..RTAS_SLOTS {
+            let lo = self.host_word(RootType::Other(USER_RTAS), k, 0);
+            let hi = self.host_word(RootType::Other(USER_RTAS), k, 1);
+            let c = self.cur;
+            let a = self.s.m.cmp(c, pred::EQ, lo, low);
+            let bh = self.s.m.cmp(c, pred::EQ, hi, high);
+            let any = self.s.m.bin(c, Bin::Or, lo, hi);
+            let set = self.s.m.cmp(c, pred::NE, any, zero);
+            let m = self.s.m.bin(c, Bin::And, a, bh);
+            let m = self.s.m.bin(c, Bin::And, m, set);
+            handled = self.s.m.bin(c, Bin::Or, handled, m);
+            matched.push(m);
+        }
+        let _ = c;
+        // Counted: rays traced here, rays left to the program's own walk.
+        {
+            let c = self.cur;
+            let (four, iu) = (self.s.m.i32(4), self.s.m.undef(self.s.t.i32));
+            let at = self.s.m.select(c, handled, zero, four);
+            let stats = self.s.root_uav_handle(crate::emit::SLOT_RTAS_STATS);
+            let one = self.s.m.i32(1);
+            let gate = self.begin_guarded(guard);
+            let i32t = self.s.t.i32;
+            let add = self.s.m.i32(0);
+            let c = self.cur;
+            self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[stats, add, at, iu, iu, one]);
+            self.end_guarded(gate, &[]);
+        }
+        // One trace per slot, in a branch of its own (a handle is not chosen
+        // by a select); lanes off and rays of no slot skip them all.
+        let on = match guard {
+            Some(g) => {
+                let c = self.cur;
+                self.s.m.bin(c, Bin::And, g, handled)
+            }
+            None => handled,
+        };
+        let i32t = self.s.t.i32;
+        let f32t = self.s.t.f32;
+        let gate = self.begin_guarded(Some(on));
+        let join = self.s.m.new_block();
+        let mut arms: Vec<(V, V, usize)> = Vec::new();
+        for (k, &m) in matched.iter().enumerate() {
+            let (then, next) = (self.s.m.new_block(), self.s.m.new_block());
+            let c = self.cur;
+            self.s.m.terminate(c, Term::CondBr(m, then, next));
+            self.cur = then;
+            let handle = self.s.root_rtas_handle(SLOT_RTAS + k as u8);
+            self.s.flags |= flags::RAYTRACING_TIER_1_1;
+            let c = self.cur;
+            // Opaque: the title's walk commits every triangle it finds
+            // nearer than the last, any-hit work or not, in the programs
+            // patched so far.
+            let force_opaque = self.s.m.i32(1);
+            let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[force_opaque]);
+            let one = self.s.m.i32(1);
+            let flags_now = self.s.m.bin(c, Bin::Or, ray_flags, one);
+            let void = self.s.t.void;
+            self.s.op(
+                c,
+                "rayQuery_TraceRayInline",
+                Attr::NoUnwind,
+                void,
+                179,
+                &[rq, handle, flags_now, mask, origin[0], origin[1], origin[2], tmin, direction[0], direction[1], direction[2], tmax],
+            );
+            let i1 = self.s.t.i1;
+            let _ = self.s.op(c, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            let status = self.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+            let t = self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            let hit = self.s.m.cmp(c, pred::NE, status, zero);
+            let hit_i = self.s.m.select(c, hit, one, zero);
+            let t = self.s.m.select(c, hit, t, tmax);
+            let t = self.as_int(t);
+            let end = self.cur;
+            self.s.m.terminate(end, Term::Br(join));
+            arms.push((hit_i, t, end));
+            self.cur = next;
+        }
+        // (No slot matched: not reached while `on` holds.)
+        let none = self.cur;
+        self.s.m.terminate(none, Term::Br(join));
+        self.cur = join;
+        let tmax_i = self.as_int(tmax);
+        let (hit_phi, t_phi) = (self.s.m.phi(join, i32t), self.s.m.phi(join, i32t));
+        let mut hits: Vec<(V, usize)> = arms.iter().map(|a| (a.0, a.2)).collect();
+        let mut ts: Vec<(V, usize)> = arms.iter().map(|a| (a.1, a.2)).collect();
+        hits.push((zero, none));
+        ts.push((tmax_i, none));
+        self.s.m.set_phi(hit_phi, hits);
+        self.s.m.set_phi(t_phi, ts);
+        let one = self.s.m.i32(1);
+        let values = [(hit_phi, zero), (t_phi, tmax_i), (one, zero)];
+        let results = self.end_guarded(gate, &values);
+        // Lanes off keep what their registers held (`write` under the guard).
+        self.write(inst, Reg::V(dst), results[0], guard);
+        self.write(inst, Reg::V(dst + 1), results[1], guard);
+        // Whether it was made here: the same for every lane of the wave (the
+        // top level is the wave's), so a lane off reads what the others do.
+        let c = self.cur;
+        let handled_i = self.s.m.select(c, handled, one, zero);
+        self.write(inst, Reg::V(dst + 2), handled_i, guard);
+        self.write(inst, Reg::V(dst + 3), zero, guard);
+        Ok(())
     }
 }

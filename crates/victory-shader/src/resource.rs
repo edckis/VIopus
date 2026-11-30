@@ -251,6 +251,11 @@ pub fn track(
                 Ok(())
             };
             match &inst.fields {
+                // The hardware ray-tracing patch's walk (`glc` set, which the
+                // console's own node tests never have): its dwords are the
+                // top level's address and the ray's flags, no descriptor
+                // (`emit` `bvh_rayquery`).
+                Fields::Image { cache, .. } if inst.name() == "image_bvh_intersect_ray" && cache.glc => {}
                 Fields::Image { rsrc, .. } if inst.name().starts_with("image_bvh") => {
                     // The ray and node test names no texture. A descriptor
                     // whose flag dwords the code sets as numbers and whose

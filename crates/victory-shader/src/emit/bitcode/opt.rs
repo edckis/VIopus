@@ -1569,7 +1569,7 @@ mod tests {
         let d = m.cmp(b, pred::NE, d, three);
         let both = m.bin(b, Bin::And, c, d);
         let (inner, out) = (m.new_block(), m.new_block());
-        m.terminate(b, Term::CondBr(both, inner, out));
+        m.reterminate(b, Term::CondBr(both, inner, out));
         let a = m.select(inner, c, x, y);
         let z = m.select(inner, d, a, y);
         m.call(inner, writes, vec![z, z]);
@@ -1601,7 +1601,7 @@ mod tests {
         // Behind the branch the same test again: its other side is never
         // run, and the join behind it has one value.
         let (deep, never, meet) = (m.new_block(), m.new_block(), m.new_block());
-        m.terminate(then, Term::CondBr(c, deep, never));
+        m.reterminate(then, Term::CondBr(c, deep, never));
         m.terminate(deep, Term::Br(meet));
         m.call(never, writes, vec![y, y]);
         m.terminate(never, Term::Br(meet));

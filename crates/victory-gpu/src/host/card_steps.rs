@@ -106,6 +106,105 @@ fn placed_order() -> bool {
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
+#[cfg(feature = "diagnostics")]
+mod placed_blockers {
+    use super::Does;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Blocker {
+        NoLater,
+        SameFullFill,
+        SamePartialFill,
+        SameCopy,
+        CrossFullFill,
+        CrossPartialFill,
+        CrossCopy,
+        RepeatedFullFill,
+        RepeatedPartialFill,
+        RepeatedCopy,
+    }
+
+    const COUNT: usize = Blocker::RepeatedCopy as usize + 1;
+    static REFUSALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+
+    /// `VICTORY_PLACED_BLOCKERS=1` reports which dependency made the planner
+    /// refuse card steps. It is off by default and never changes the plan.
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_BLOCKERS"))
+    }
+
+    pub(super) fn classify(
+        does: &[Does],
+        steps: &[(usize, usize)],
+        list_ends: &[usize],
+        behind: Option<(usize, usize)>,
+    ) -> Blocker {
+        use Blocker::*;
+        let Some((placed, dependent)) = behind else {
+            return NoLater;
+        };
+        // Distinct entries of the submission can refer to the same list.
+        let same = list_ends.partition_point(|&end| end <= placed)
+            == list_ends.partition_point(|&end| end <= dependent);
+        let repeated = !same && steps[placed].0 == steps[dependent].0;
+        let Does::Placed { dst, len, .. } = does[placed] else {
+            unreachable!("placed-copy refusal did not identify a placed copy");
+        };
+        let full_fill = match does[dependent] {
+            Does::Fill {
+                src, len: fill_len, ..
+            } => {
+                let offset = src.checked_sub(dst);
+                Some(offset.is_some_and(|offset| offset <= len && fill_len <= len - offset))
+            }
+            // The planner only selects fills and copies.
+            Does::Copy { .. } => None,
+            _ => unreachable!("placed-copy refusal did not identify a selected fill or copy"),
+        };
+        match (same, repeated, full_fill) {
+            (true, _, Some(true)) => SameFullFill,
+            (true, _, Some(false)) => SamePartialFill,
+            (true, _, None) => SameCopy,
+            (false, true, Some(true)) => RepeatedFullFill,
+            (false, true, Some(false)) => RepeatedPartialFill,
+            (false, true, None) => RepeatedCopy,
+            (false, false, Some(true)) => CrossFullFill,
+            (false, false, Some(false)) => CrossPartialFill,
+            (false, false, None) => CrossCopy,
+        }
+    }
+
+    pub(super) fn note(blocker: Blocker) {
+        REFUSALS[blocker as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn log() {
+        let counts = REFUSALS.each_ref().map(|counter| counter.swap(0, Relaxed));
+        let [
+            no_later,
+            same_full_fill,
+            same_partial_fill,
+            same_copy,
+            cross_full_fill,
+            cross_partial_fill,
+            cross_copy,
+            repeated_full_fill,
+            repeated_partial_fill,
+            repeated_copy,
+        ] = counts;
+        tracing::info!(
+            "placed-copy refusals (VICTORY_PLACED_BLOCKERS=1) total={} no_later={no_later} \
+             same_full_fill={same_full_fill} same_partial_fill={same_partial_fill} same_copy={same_copy} \
+             cross_full_fill={cross_full_fill} cross_partial_fill={cross_partial_fill} cross_copy={cross_copy} \
+             repeated_full_fill={repeated_full_fill} repeated_partial_fill={repeated_partial_fill} repeated_copy={repeated_copy}",
+            counts.iter().sum::<u64>(),
+        );
+    }
+}
+
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
 const BETWEEN: u64 = 4 << 20;
@@ -443,7 +542,13 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+/// When requested, `list_ends` records the exclusive step end of each list
+/// occurrence in submission order, including lists with no relevant steps.
+fn does_of(
+    written: &[(usize, usize)],
+    runs: &[&HostList],
+    mut list_ends: Option<&mut Vec<usize>>,
+) -> (Vec<Does>, Vec<(usize, usize)>) {
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
@@ -483,6 +588,9 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
         }
+        if let Some(ends) = list_ends.as_deref_mut() {
+            ends.push(does.len());
+        }
     }
     (does, steps)
 }
@@ -502,7 +610,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let (does, steps) = does_of(&written, runs, None);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
@@ -716,8 +824,18 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        #[cfg(feature = "diagnostics")]
+        let mut list_ends = placed_blockers::on().then(|| Vec::with_capacity(runs.len()));
+        #[cfg(not(feature = "diagnostics"))]
+        let mut list_ends = None;
+        let (does, steps) = does_of(written, runs, list_ends.as_mut());
+        let mut behind = None;
+        let chosen = plan(&does, stage(), placed_order(), &mut behind);
+        #[cfg(feature = "diagnostics")]
+        if let (Err(BEHIND_PLACED), Some(list_ends)) = (&chosen, list_ends) {
+            placed_blockers::note(placed_blockers::classify(&does, &steps, &list_ends, behind));
+        }
+        let chosen = chosen?;
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -943,6 +1061,9 @@ pub(super) fn log(frames: f64) {
     );
     #[cfg(feature = "diagnostics")]
     {
+        if placed_blockers::on() {
+            placed_blockers::log();
+        }
         let r: Vec<f64> = place::READERS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if r.iter().any(|&n| n > 0.0) {
             tracing::info!(
@@ -1079,6 +1200,61 @@ mod tests {
         assert_eq!(behind(&[placed, copy(3000, 5000, 8, true)]), Some((0, 1)));
         assert_eq!(behind(&[copy(2060, 5000, 8, true), placed]), None);
         assert_eq!(behind(&[placed, copy(2060, 5000, 8, true)]), Some((0, 1)));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn placed_blockers_distinguish_ranges_and_list_occurrences() {
+        use placed_blockers::Blocker::*;
+
+        let placed = Does::Placed {
+            dst: 2000,
+            src: 3000,
+            len: 64,
+        };
+        let classify = |does: &[Does], steps: &[(usize, usize)], ends: &[usize], by_order| {
+            let mut behind = None;
+            assert_eq!(plan(does, 2, by_order, &mut behind), Err(BEHIND_PLACED));
+            placed_blockers::classify(does, steps, ends, behind)
+        };
+
+        for (dependent, same, cross, repeated) in [
+            (
+                fill(2016, 32, true),
+                SameFullFill,
+                CrossFullFill,
+                RepeatedFullFill,
+            ),
+            (
+                fill(2032, 64, true),
+                SamePartialFill,
+                CrossPartialFill,
+                RepeatedPartialFill,
+            ),
+            (
+                copy(4000, 2016, 32, true),
+                SameCopy,
+                CrossCopy,
+                RepeatedCopy,
+            ),
+        ] {
+            let steps = [placed, dependent];
+            assert_eq!(classify(&steps, &[(10, 0), (10, 1)], &[2], true), same);
+            // The empty list between the two steps has the same end index.
+            assert_eq!(
+                classify(&steps, &[(10, 0), (20, 0)], &[1, 1, 2], true),
+                cross
+            );
+            let twice = [dependent, placed, dependent, placed];
+            assert_eq!(
+                classify(&twice, &[(10, 0), (10, 1), (10, 0), (10, 1)], &[2, 4], true),
+                repeated,
+            );
+        }
+
+        let steps = [fill(2000, 64, true), placed];
+        assert_eq!(classify(&steps, &[(10, 0), (10, 1)], &[2], false), NoLater);
+        assert!(plan(&steps, 2, true, &mut None).is_ok());
     }
 
     /// Whatever the steps, done level by level (in a level every read
