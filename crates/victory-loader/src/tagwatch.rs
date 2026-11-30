@@ -20,8 +20,8 @@ const RING: usize = 4096;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static STUB: AtomicUsize = AtomicUsize::new(0);
-/// Hits caught by the handler: [rip, thread, dr6, address hit, value, 7 stack words].
-static HITS: [[AtomicU64; 12]; 256] = [const { [const { AtomicU64::new(0) }; 12] }; 256];
+/// Hits caught by the handler: [rip, thread, dr6, address hit, value, 32 stack words].
+static HITS: [[AtomicU64; 37]; 256] = [const { [const { AtomicU64::new(0) }; 37] }; 256];
 static HIT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WATCHED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -49,7 +49,7 @@ unsafe extern "system" fn on_exception(info: *mut windows_sys::Win32::System::Di
             h[2].store(context.Dr6, Ordering::Relaxed);
             h[3].store(at, Ordering::Relaxed);
             h[4].store(if at != 0 { std::ptr::read_volatile(at as *const u64) } else { 0 }, Ordering::Relaxed);
-            for i in 0..7 {
+            for i in 0..32 {
                 h[5 + i].store(std::ptr::read_volatile((context.Rsp as *const u64).add(i)), Ordering::Relaxed);
             }
         }
@@ -148,8 +148,13 @@ fn watch(base: usize) {
     let mut fixed: [u64; 2] = [0, 0];
     let mut newest: [u64; 2] = [0, 0];
     let mut last_arm = std::time::Instant::now();
+    let mut rotate = 0usize;
     let mut hits_logged = 0;
     let mut odd_logged = 0;
+    let mut pool_logged = 0;
+    let mut counts = [0u64; 3];
+    let mut records: std::collections::HashMap<u64, (u64, std::time::Instant, u64)> = std::collections::HashMap::new();
+    let mut owners: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
     let started = std::time::Instant::now();
     let rel = |p: u64| if p as usize >= base && (p as usize) < base + 0x1000_0000 { format!("title+{:#x}", p as usize - base) } else { format!("{p:#x}") };
     eprintln!("tag watch: on (stub {stub:#x})");
@@ -162,11 +167,43 @@ fn watch(base: usize) {
         }
         while seen < now {
             // SAFETY: inside the ring.
-            let at = unsafe { std::ptr::read_volatile(ring.add(seen as usize % RING)) };
+            let entry = unsafe { std::ptr::read_volatile(ring.add(seen as usize % RING)) };
             seen += 1;
-            if let Some([n, s]) = read16(at) {
-                known.insert(at, (n, s, std::time::Instant::now()));
-                newest = [at, newest[0]];
+            let (at, kind) = (entry & !7, entry & 7);
+            match kind {
+                0 => {
+                    if let Some([n, s]) = read16(at) {
+                        known.insert(at, (n, s, std::time::Instant::now()));
+                        newest = [at, newest[0]];
+                    }
+                }
+                1 | 2 => {
+                    // A pool record handed out (1, +0x5c280) or released (2, +0x24749d0).
+                    let memory = read16(at + 0x10).map_or(0, |m| m[0]);
+                    let was = records.insert(at, (kind, std::time::Instant::now(), memory));
+                    if let Some((before, t, _)) = was {
+                        if before == kind && pool_logged < 60 {
+                            pool_logged += 1;
+                            eprintln!(
+                                "tag watch: pool record {at:#x} (memory {memory:#x}) {} twice, {:.0} ms apart ({:.1} s in)",
+                                if kind == 1 { "HANDED OUT" } else { "RELEASED" },
+                                t.elapsed().as_secs_f64() * 1000.0,
+                                started.elapsed().as_secs_f64()
+                            );
+                        }
+                    }
+                    if kind == 1 && memory != 0 {
+                        if let Some(&other) = owners.get(&memory) {
+                            if other != at && records.get(&other).is_some_and(|r| r.0 == 1) && pool_logged < 60 {
+                                pool_logged += 1;
+                                eprintln!("tag watch: memory {memory:#x} handed out by record {at:#x} while record {other:#x} holds it ({:.1} s in)", started.elapsed().as_secs_f64());
+                            }
+                        }
+                        owners.insert(memory, at);
+                    }
+                    counts[kind as usize] += 1;
+                }
+                _ => {}
             }
         }
         if known.len() > 20000 {
@@ -196,15 +233,38 @@ fn watch(base: usize) {
             }
             known.insert(at, (n2, s2, t));
         }
-        if last_arm.elapsed() >= std::time::Duration::from_millis(50) {
-            arm([fixed[0], fixed[1], newest[0].wrapping_add(8) * u64::from(newest[0] != 0), newest[1].wrapping_add(8) * u64::from(newest[1] != 0)]);
+        // Tags went odd 0.4-9 s after they were made: watch the next field
+        // of four tags of that age, other ones every 100 ms.
+        if last_arm.elapsed() >= std::time::Duration::from_millis(100) {
+            let mut pick = [0u64; 4];
+            let mut k = 0;
+            rotate = rotate.wrapping_add(1);
+            let mut aged: Vec<u64> = known
+                .iter()
+                .filter(|(_, (n, s, t))| !odd(*n, *s) && (300..4000).contains(&t.elapsed().as_millis()))
+                .map(|(&a, _)| a)
+                .collect();
+            aged.sort_unstable();
+            if !aged.is_empty() {
+                let step = (aged.len() / 4).max(1);
+                for i in 0..4.min(aged.len()) {
+                    pick[k] = aged[(rotate + i * step) % aged.len()];
+                    k += 1;
+                }
+            }
+            let _ = (fixed, newest);
+            arm(pick);
+            if rotate % 100 == 0 {
+                eprintln!("tag watch: {} tags known, {} of the watched age; pool records handed out {}, released {}", known.len(), aged.len(), counts[1], counts[2]);
+            }
             last_arm = std::time::Instant::now();
         }
         let hits = HIT_COUNT.load(Ordering::Relaxed).min(HITS.len());
         while hits_logged < hits {
             let h: Vec<u64> = HITS[hits_logged].iter().map(|v| v.load(Ordering::Relaxed)).collect();
             hits_logged += 1;
-            let stack: Vec<String> = h[5..].iter().map(|&p| rel(p)).collect();
+            let b = base as u64;
+            let stack: Vec<String> = h[5..].iter().enumerate().filter(|(i, p)| *i == 0 || (**p >= b && **p < b + 0x1000_0000)).map(|(i, &p)| format!("[{i}]{}", rel(p))).collect();
             let in_stub = (h[0] as usize).wrapping_sub(stub) < 0x100;
             eprintln!(
                 "tag watch: write caught at {} (thread {}, dr6 {:#x}) to {:#x}, now {:#x}{}; stack {}",
@@ -220,7 +280,38 @@ fn watch(base: usize) {
     }
 }
 
-/// Patches both tag stores of the image at `base` and starts the watch.
+/// One recording stub: `orig` (the bytes it replaces, run first), then
+/// `reg | kind` goes into the ring (`mov_rdx_reg`: `mov rdx, <reg>`).
+fn stub_code(at: usize, orig: &[u8], mov_rdx_reg: [u8; 3], kind: u8, idx: usize, ring: usize) -> Vec<u8> {
+    let mut c: Vec<u8> = orig.to_vec();
+    c.extend_from_slice(&[0x9c, 0x50, 0x51, 0x52]); // pushfq; push rax; push rcx; push rdx
+    c.extend_from_slice(&mov_rdx_reg);
+    c.extend_from_slice(&[0x48, 0x83, 0xca, kind]); // or rdx, kind
+    c.extend_from_slice(&[0xb8, 1, 0, 0, 0]); // mov eax, 1
+    c.extend_from_slice(&[0xf0, 0x0f, 0xc1, 0x05]); // lock xadd [rip+d], eax
+    let d = (idx as i64) - (at + c.len() + 4) as i64;
+    c.extend_from_slice(&(d as i32).to_le_bytes());
+    c.extend_from_slice(&[0x25, 0xff, 0x0f, 0, 0]); // and eax, 0xfff
+    c.extend_from_slice(&[0x48, 0x8d, 0x0d]); // lea rcx, [rip+d]
+    let d = (ring as i64) - (at + c.len() + 4) as i64;
+    c.extend_from_slice(&(d as i32).to_le_bytes());
+    c.extend_from_slice(&[0x48, 0x89, 0x14, 0xc1]); // mov [rcx+rax*8], rdx
+    c.extend_from_slice(&[0x5a, 0x59, 0x58, 0x9d, 0xc3]); // pop rdx; pop rcx; pop rax; popfq; ret
+    c
+}
+
+/// Offsets in the stub page (made absolute in `apply` through `STUB`).
+const STUB_IDX_OFF: usize = 0x800;
+const STUB_RING_OFF: usize = 0x1000;
+
+/// The pool's hand-out (+0x5c280: `mov [rsi+0x40], rdi; vxorps xmm0, xmm0, xmm0`,
+/// rsi the record) and release (+0x24749d0's loop: `mov [rdi+0x18], rsi; mov
+/// [rdi+0x50], eax`, rdi the record).
+const HAND_OUT: (usize, [u8; 8]) = (0x5c2e4, [0x48, 0x89, 0x7e, 0x40, 0xc5, 0xf8, 0x57, 0xc0]);
+const RELEASE: (usize, [u8; 7]) = (0x2474a4f, [0x48, 0x89, 0x77, 0x18, 0x89, 0x47, 0x50]);
+
+/// Patches the tag stores and the pool's hand-out and release of the image
+/// at `base` and starts the watch.
 ///
 /// # Safety
 /// The image stays mapped and nothing of it runs yet; `near` gives memory
@@ -230,40 +321,46 @@ pub unsafe fn apply(base: usize, near: impl Fn(usize) -> Option<usize>) -> Resul
     use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, FlushInstructionCache};
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    for at in SITES {
+    let same = |at: usize, was: &[u8]| {
         // SAFETY: inside the image (the caller checked its size).
-        if unsafe { std::slice::from_raw_parts((base + at) as *const u8, WAS.len()) } != WAS {
-            return Err("a tag store's bytes are not the ones expected");
-        }
+        unsafe { std::slice::from_raw_parts((base + at) as *const u8, was.len()) == was }
+    };
+    if !SITES.iter().all(|&at| same(at, &WAS)) || !same(HAND_OUT.0, &HAND_OUT.1) || !same(RELEASE.0, &RELEASE.1) {
+        return Err("a watched site's bytes are not the ones expected");
     }
-    let stub = near(0x10000).ok_or("no memory for the tag stub within 2 GB of the image")?;
+    let stub = near(0x20000).ok_or("no memory for the tag stub within 2 GB of the image")?;
     // SAFETY: fresh memory of ours; the image as documented.
     unsafe {
         let mut old = 0;
-        if VirtualProtect(stub as *const _, 0x10000, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+        if VirtualProtect(stub as *const _, 0x20000, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
             return Err("Windows would not make the stub executable");
         }
-        let mut code: Vec<u8> = Vec::new();
-        code.extend_from_slice(&WAS); // the two stores
-        code.extend_from_slice(&[0x9c, 0x50, 0x51]); // pushfq; push rax; push rcx
-        code.extend_from_slice(&[0xb8, 1, 0, 0, 0]); // mov eax, 1
-        code.extend_from_slice(&[0xf0, 0x0f, 0xc1, 0x05]); // lock xadd [rip+d], eax
-        let d = (stub + 0x800) as i64 - (stub + code.len() + 4) as i64;
-        code.extend_from_slice(&(d as i32).to_le_bytes());
-        code.extend_from_slice(&[0x25, 0xff, 0x0f, 0, 0]); // and eax, 0xfff
-        code.extend_from_slice(&[0x48, 0x8d, 0x0d]); // lea rcx, [rip+d]
-        let d = (stub + 0x1000) as i64 - (stub + code.len() + 4) as i64;
-        code.extend_from_slice(&(d as i32).to_le_bytes());
-        code.extend_from_slice(&[0x4c, 0x89, 0x34, 0xc1]); // mov [rcx+rax*8], r14
-        code.extend_from_slice(&[0x59, 0x58, 0x9d, 0xc3]); // pop rcx; pop rax; popfq; ret
-        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
-        FlushInstructionCache(GetCurrentProcess(), stub as *const _, code.len());
-        for at in SITES {
+        let (idx, ring) = (stub + STUB_IDX_OFF, stub + STUB_RING_OFF);
+        // Tag stub at +0, hand-out at +0x100, release at +0x200.
+        let stubs: [(usize, Vec<u8>); 3] = [
+            (stub, stub_code(stub, &WAS, [0x4c, 0x89, 0xf2], 0, idx, ring)),             // mov rdx, r14
+            (stub + 0x100, stub_code(stub + 0x100, &HAND_OUT.1, [0x48, 0x89, 0xf2], 1, idx, ring)), // mov rdx, rsi
+            (stub + 0x200, stub_code(stub + 0x200, &RELEASE.1, [0x48, 0x89, 0xfa], 2, idx, ring)),  // mov rdx, rdi
+        ];
+        for (at, code) in &stubs {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), *at as *mut u8, code.len());
+            FlushInstructionCache(GetCurrentProcess(), *at as *const _, code.len());
+        }
+        let mut sites: Vec<(usize, usize, usize)> = SITES.iter().map(|&a| (a, WAS.len(), stub)).collect();
+        sites.push((HAND_OUT.0, HAND_OUT.1.len(), stub + 0x100));
+        sites.push((RELEASE.0, RELEASE.1.len(), stub + 0x200));
+        for (at, len, to) in sites {
             let p = base + at;
-            let rel = (stub as i64 - (p + 5) as i64) as i32;
+            let rel = (to as i64 - (p + 5) as i64) as i32;
             let mut site = vec![0xe8];
             site.extend_from_slice(&rel.to_le_bytes());
-            site.extend_from_slice(&[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00]);
+            // Multi-byte nops for the rest.
+            match len - 5 {
+                6 => site.extend_from_slice(&[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00]),
+                3 => site.extend_from_slice(&[0x0f, 0x1f, 0x00]),
+                2 => site.extend_from_slice(&[0x66, 0x90]),
+                _ => return Err("no nop of that length"),
+            }
             if VirtualProtect(p as *const _, site.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
                 return Err("Windows would not make the code writable");
             }
