@@ -1596,6 +1596,16 @@ fn into_destination(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // LOCAL (re-pool) diagnostics: where reads land in low title memory.
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LOG.get_or_init(|| std::env::var_os("VICTORY_DS_LOG").is_some_and(|v| v == "1")) && (request.destination as usize) < 0x1_0000_0000 {
+        tracing::info!(
+            at = format_args!("{:#x}", request.destination as usize),
+            len = format_args!("{len:#x}"),
+            paged = request.options & PAGE_DESTINATION != 0,
+            "ds log: a read lands"
+        );
+    }
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the

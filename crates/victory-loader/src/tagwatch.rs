@@ -155,6 +155,8 @@ fn watch(base: usize) {
     let mut counts = [0u64; 3];
     let mut records: std::collections::HashMap<u64, (u64, std::time::Instant, u64)> = std::collections::HashMap::new();
     let mut owners: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    let mut live: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut size_logged = 0u64;
     let started = std::time::Instant::now();
     let rel = |p: u64| if p as usize >= base && (p as usize) < base + 0x1000_0000 { format!("title+{:#x}", p as usize - base) } else { format!("{p:#x}") };
     eprintln!("tag watch: on (stub {stub:#x})");
@@ -191,6 +193,29 @@ fn watch(base: usize) {
                                 started.elapsed().as_secs_f64()
                             );
                         }
+                    }
+                    // Blocks in use that overlap (block size from the title's global).
+                    if kind == 1 && memory != 0 {
+                        let size = u64::from(read16(base as u64 + 0x75df1cc).map_or(0x20000, |m| m[0] as u32));
+                        if size_logged != size {
+                            size_logged = size;
+                            eprintln!("tag watch: pool block size {size:#x}");
+                        }
+                        for (&b, &rec) in live.range(memory.saturating_sub(size - 1)..memory + size) {
+                            if rec != at && pool_logged < 60 {
+                                pool_logged += 1;
+                                eprintln!(
+                                    "tag watch: OVERLAP: record {at:#x} hands out {memory:#x}..{:#x} while record {rec:#x} holds {b:#x}..{:#x} ({:.1} s in)",
+                                    memory + size,
+                                    b + size,
+                                    started.elapsed().as_secs_f64()
+                                );
+                            }
+                        }
+                        live.insert(memory, at);
+                    }
+                    if kind == 2 && memory != 0 && live.get(&memory) == Some(&at) {
+                        live.remove(&memory);
                     }
                     if kind == 1 && memory != 0 {
                         if let Some(&other) = owners.get(&memory) {

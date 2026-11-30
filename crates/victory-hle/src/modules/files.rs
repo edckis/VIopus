@@ -535,6 +535,11 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    // LOCAL (re-pool) diagnostics: where the title's reads land in low memory.
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LOG.get_or_init(|| std::env::var_os("VICTORY_DS_LOG").is_some_and(|v| v == "1")) && (buffer as usize) < 0x1_0000_0000 {
+        tracing::info!(at = format_args!("{:#x}", buffer as usize), len = format_args!("{len:#x}"), overlapped = !overlapped.is_null(), "ds log: ReadFile lands");
+    }
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
     let _census = crate::census::kernel_writing(buffer as usize, len as usize);
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
