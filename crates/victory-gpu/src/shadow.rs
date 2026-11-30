@@ -4081,6 +4081,19 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        // Small ranges of write-watched memory are copied without asking
+        // (`VICTORY_COMPARE_SMALL=<KiB>`, off by default): the kernel's
+        // asking costs some 1.4 us per page it finds written and resets, and
+        // the title writes the same small ranges (constants) every frame: 84
+        // askings a frame under 1 MiB, 0.1 ms each, 8.3 ms a frame on the
+        // submitting thread (timeline cur.110). A copy of 256 KiB is some 25
+        // us, and only what differs goes up to the card after it.
+        let small = compare_small();
+        if small != 0 && to - from <= small && self.watched.load(Ordering::Relaxed) == 1 {
+            COMPARED_SMALL[0].fetch_add(1, Ordering::Relaxed);
+            COMPARED_SMALL[1].fetch_add((to - from) as u64, Ordering::Relaxed);
+            return self.copy(from, to);
+        }
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
@@ -5961,3 +5974,12 @@ pub(crate) fn near(va: u64) -> String {
     }
     text
 }
+
+/// `VICTORY_COMPARE_SMALL=<KiB>` in bytes (0: off; see `Shadow::update_free`).
+fn compare_small() -> usize {
+    static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| std::env::var("VICTORY_COMPARE_SMALL").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0) << 10)
+}
+
+/// Ranges copied without asking (`compare_small`), and their bytes, since the start.
+pub(crate) static COMPARED_SMALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
