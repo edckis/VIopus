@@ -251,6 +251,12 @@ impl Recording {
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            // Option A: what it refreshes, gathered while the list is still
+            // ours alone (before `done`: the submit may take it at once) and
+            // refreshed by threads of their own (`crate::host::prep_early`).
+            if closed && crate::host::prep_early_on() && !self.abandoned.load(Acquire) && let Some(host) = super::host_list(back) {
+                crate::host::prep_early(host);
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {

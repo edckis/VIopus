@@ -3996,6 +3996,13 @@ impl Shadow {
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
+    /// Whether an early refresh (`crate::host::prep_early`) of this copy is
+    /// cheap: it is watched (a refresh copies only what changed) and not in
+    /// place.
+    pub(crate) fn early_ok(&self) -> bool {
+        self.place.is_none() && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+    }
+
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {

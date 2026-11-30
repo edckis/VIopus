@@ -11439,3 +11439,108 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+/// Option A ("prepare early", `VICTORY_PREP_EARLY=1`, off by default): when a
+/// title list is translated to its end (`crate::list::thin`), the copies it
+/// refreshes in front of its steps and the textures it brings up to date are
+/// refreshed at once, on threads of their own, instead of only when the
+/// title submits it. The title records a frame's lists over most of the
+/// frame and submits most of them at its end; the refreshes ran then, on the
+/// way from the title's submit to the card (13.5 ms of a 45.8 ms frame's
+/// chain, timeline now.60: a texture's refresh 8.2, a copy's 5.3). At the
+/// submit the same refreshes run as before and find only what the title
+/// wrote since (the write watch and guards note it).
+///
+/// Why it is right: a refresh copies the title's bytes as they are into the
+/// copy, around ranges flights in the air write (`Shadow::update`'s
+/// `pending`); the title wrote those bytes before it closed the list, and on
+/// the console the card would see them from then on. Two refreshes of one copy or
+/// texture wait for each other (its own locks: `copied`, `last`).
+pub(crate) fn prep_early_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PREP_EARLY").is_some_and(|v| v == "1") && wide_refresh())
+}
+
+
+/// Early refreshes waiting: copies (from, to) and textures.
+type PrepJob = (Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>, Vec<std::sync::Arc<crate::texture::Staging>>);
+static PREP_JOBS: std::sync::Mutex<std::collections::VecDeque<PrepJob>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+static PREP_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+/// Lists, copy refreshes, textures, microseconds, bytes: since the last line.
+static PREP_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// A list of ours translated to its end ([`prep_early_on`]).
+pub(crate) fn prep_early(list: &HostList) {
+    // (`VICTORY_PREP_TEXTURES=0`: copies only.)
+    static TEXTURES: OnceLock<bool> = OnceLock::new();
+    let textures = *TEXTURES.get_or_init(|| std::env::var_os("VICTORY_PREP_TEXTURES").is_none_or(|v| v != "0"));
+    let front = list_front(&list.deferred().copies, wide_textures() && textures);
+    let by: std::collections::HashMap<usize, &std::sync::Arc<crate::shadow::Shadow>> = front.shadows.iter().map(|(k, s)| (*k, s)).collect();
+    let spans: Vec<_> = front
+        .copies
+        .iter()
+        // Cheap ones only: watched copies, spans of at most 1 MiB (the first
+        // refresh of a copy is whole; the heap's 2.3 GB at the first world
+        // frame twice tripped the title's GPU watchdog).
+        .filter(|c| c.1 < c.2 && c.2 - c.1 <= 1 << 20)
+        .filter_map(|&(key, from, to, _)| Some(((*by.get(&key)?).clone(), from, to)))
+        .filter(|(shadow, ..)| shadow.early_ok())
+        .collect();
+    if spans.is_empty() && front.textures.is_empty() {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let n = std::env::var("VICTORY_PREP_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3usize).clamp(1, 8);
+        for i in 0..n {
+            let _ = std::thread::Builder::new().name(format!("victory-prep-{i}")).spawn(prep_worker);
+        }
+    });
+    PREP_STATS[0].fetch_add(1, Ordering::Relaxed);
+    PREP_JOBS.lock().unwrap_or_else(|e| e.into_inner()).push_back((spans, front.textures));
+    PREP_MOVED.notify_one();
+}
+
+fn prep_worker() {
+    crate::cores::keep_many_on_fast_cores("victory-prep");
+    let mut last_line = std::time::Instant::now();
+    loop {
+        let (spans, textures) = {
+            let mut jobs = PREP_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = jobs.pop_front() {
+                    break job;
+                }
+                jobs = PREP_MOVED.wait(jobs).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let started = std::time::Instant::now();
+        let mut bytes = 0;
+        for staging in &textures {
+            staging.refresh();
+        }
+        for (shadow, from, to) in &spans {
+            if shadow.nothing_new(*from, *to - *from) {
+                continue;
+            }
+            let _one = crate::timeline::span("early: a copy's refresh");
+            bytes += shadow.update(*from, *to - *from);
+        }
+        PREP_STATS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        PREP_STATS[2].fetch_add(textures.len() as u64, Ordering::Relaxed);
+        PREP_STATS[3].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        PREP_STATS[4].fetch_add(bytes as u64, Ordering::Relaxed);
+        if last_line.elapsed() >= std::time::Duration::from_secs(10) {
+            last_line = std::time::Instant::now();
+            let s: Vec<u64> = PREP_STATS.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
+            tracing::info!(
+                lists = s[0],
+                copy_refreshes = s[1],
+                textures = s[2],
+                ms = s[3] / 1000,
+                mb = s[4] >> 20,
+                "prepared early (VICTORY_PREP_EARLY), since the last line"
+            );
+        }
+    }
+}
