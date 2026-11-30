@@ -27,7 +27,7 @@ while ((Get-Date) -lt $deadline -and -not $game.HasExited) {
   }
 }
 if ($enters -gt 0) { Say "  pressed Enter $enters time(s) while waiting for the world" }
-if ($game.HasExited) { Say "$Tag game exited before the world (crash?)"; exit 1 }
+if ($game.HasExited) { Say "$Tag game exited before the world (crash?), exit code $($game.ExitCode)"; Copy-Item $log "$scr\bench7-$Tag.err" -Force -ErrorAction SilentlyContinue; exit 1 }
 if ($hits -lt 2) { Say "$Tag never reached the world"; & "$scr\gk.ps1" stop | Out-Null; exit 1 }
 Start-Sleep 45
 function Phase($name, [scriptblock]$during) {
