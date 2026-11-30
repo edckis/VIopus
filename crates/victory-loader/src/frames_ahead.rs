@@ -62,7 +62,7 @@ pub fn ring() -> usize {
 
 /// Read-write memory within 2 GB of the image.
 #[cfg(windows)]
-unsafe fn near(base: usize, size: usize, len: usize) -> Option<usize> {
+pub(crate) unsafe fn near(base: usize, size: usize, len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
     let mut at = (base + size + 0x10_0000 + 0xffff) & !0xffff;
     for _ in 0..4096 {
@@ -178,4 +178,11 @@ pub unsafe fn apply(base: usize, size: usize) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+/// [`near`] for other local patches.
+#[cfg(windows)]
+pub fn near_pub(base: usize, size: usize, len: usize) -> Option<usize> {
+    // SAFETY: asks for fresh memory.
+    unsafe { near(base, size, len) }
 }

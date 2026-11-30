@@ -153,6 +153,9 @@ impl Front {
         if self.closed {
             return;
         }
+        if let Some(r) = &self.recording {
+            r.closed_us.store(now_us(), Relaxed);
+        }
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
@@ -185,6 +188,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// When the title closed it (`now_us`; 0: not yet).
+    closed_us: AtomicU64,
 }
 
 #[derive(Default)]
@@ -210,6 +215,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            closed_us: AtomicU64::new(0),
         }
     }
 
@@ -946,4 +952,31 @@ mod tests {
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
     }
+}
+
+/// Microseconds since the first call.
+fn now_us() -> u64 {
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// LOCAL (re-pool) diagnostics, option B: how long ago each of `lists` was
+/// closed by the title, in milliseconds, in their order (-1: not closed or
+/// not recorded).
+pub(crate) fn closed_ages(lists: &[This]) -> Vec<f64> {
+    let now = now_us();
+    lists
+        .iter()
+        .map(|&l| {
+            if l.is_null() {
+                return -1.0;
+            }
+            // SAFETY: the title passes its lists.
+            let front = unsafe { &(*l.cast::<List>()).thin };
+            match front.recording.as_ref().map(|r| r.closed_us.load(Relaxed)) {
+                Some(t) if t != 0 => (now.saturating_sub(t)) as f64 / 1000.0,
+                _ => -1.0,
+            }
+        })
+        .collect()
 }

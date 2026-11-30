@@ -572,6 +572,35 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
+    // LOCAL (re-pool) diagnostics, option B: who submits the big batches
+    // (`VICTORY_ECL_SITES=1`): each new call chain of a submission of 20 or
+    // more lists, once (raw addresses; the image's base is in the log).
+    #[cfg(windows)]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("VICTORY_ECL_SITES").is_some_and(|v| v == "1")) && count >= 20 {
+            static SEEN: std::sync::Mutex<Vec<[usize; 12]>> = std::sync::Mutex::new(Vec::new());
+            let mut frames = [std::ptr::null_mut(); 12];
+            // SAFETY: room for 12 frames.
+            let n = unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, 12, frames.as_mut_ptr(), std::ptr::null_mut()) };
+            let mut key = [0usize; 12];
+            for (k, f) in key.iter_mut().zip(&frames[..n as usize]) {
+                *k = *f as usize;
+            }
+            static BIG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if BIG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 0 && crate::list::thin::on() {
+                // SAFETY: the title passes `count` lists.
+                let all = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+                let ages: Vec<String> = crate::list::thin::closed_ages(all).iter().map(|a| format!("{a:.1}")).collect();
+                tracing::info!(lists = count, ages = %ages.join(" "), "ecl ages: ms since each list (in submission order) was closed");
+            }
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&key) && seen.len() < 64 {
+                seen.push(key);
+                tracing::info!(lists = count, thread = format_args!("{:?}", std::thread::current().id()), chain = format_args!("{:x?}", &key[..n as usize]), "ecl sites: a big submission's call chain");
+            }
+        }
+    }
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.

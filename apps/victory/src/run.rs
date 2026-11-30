@@ -261,6 +261,17 @@ pub fn run(
             Err(why) => println!("frames ahead: not patched: {why}"),
         }
     }
+    // LOCAL (re-pool), option B: who posts the title's submission jobs.
+    #[cfg(windows)]
+    if execute && victory_loader::tagwatch::job_asked() {
+        let size = image.info().size_of_image as usize;
+        let base = image.base();
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        match unsafe { victory_loader::tagwatch::apply_jobs(base, |len| victory_loader::frames_ahead::near_pub(base, size, len)) } {
+            Ok(()) => println!("job watch: on"),
+            Err(why) => println!("job watch: not patched: {why}"),
+        }
+    }
     // LOCAL TESTING ONLY (branch re-pool): the big streaming pool's slot
     // allocator hooked (VICTORY_TILE_POOL=1 counted, =2 slots that follow).
     #[cfg(windows)]

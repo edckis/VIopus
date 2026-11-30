@@ -4090,7 +4090,10 @@ impl Shadow {
         // us, and only what differs goes up to the card after it.
         let small = compare_small();
         if small != 0 && to - from <= small && self.watched.load(Ordering::Relaxed) == 1 {
-            COMPARED_SMALL[0].fetch_add(1, Ordering::Relaxed);
+            let n = COMPARED_SMALL[0].fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() && n >= 1024 {
+                tracing::info!(ranges = n, mb = COMPARED_SMALL[1].load(Ordering::Relaxed) >> 20, "small watched ranges copied without asking so far (VICTORY_COMPARE_SMALL)");
+            }
             COMPARED_SMALL[1].fetch_add((to - from) as u64, Ordering::Relaxed);
             return self.copy(from, to);
         }

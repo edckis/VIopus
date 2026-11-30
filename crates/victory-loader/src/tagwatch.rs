@@ -23,6 +23,8 @@ static STUB: AtomicUsize = AtomicUsize::new(0);
 /// Hits caught by the handler: [rip, thread, dr6, address hit, value, 32 stack words].
 static HITS: [[AtomicU64; 37]; 256] = [const { [const { AtomicU64::new(0) }; 37] }; 256];
 static HIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Threads the last arming went over.
+static ARMED_THREADS: AtomicUsize = AtomicUsize::new(0);
 static WATCHED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// `VICTORY_TAG_WATCH=1`.
@@ -85,7 +87,7 @@ fn arm(addresses: [u64; 4]) {
         if snap == INVALID_HANDLE_VALUE {
             return;
         }
-        let mut ids = Vec::with_capacity(512);
+        let mut ids = Vec::with_capacity(4096);
         let mut e: THREADENTRY32 = std::mem::zeroed();
         e.dwSize = size_of::<THREADENTRY32>() as u32;
         let mut ok = Thread32First(snap, &mut e) != 0;
@@ -96,6 +98,7 @@ fn arm(addresses: [u64; 4]) {
             ok = Thread32Next(snap, &mut e) != 0;
         }
         CloseHandle(snap);
+        ARMED_THREADS.store(ids.len(), Ordering::Relaxed);
         for id in ids {
             let t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, id);
             if t.is_null() {
@@ -399,4 +402,124 @@ pub unsafe fn apply(base: usize, near: impl Fn(usize) -> Option<usize>) -> Resul
     }
     std::thread::Builder::new().name("tag watch".into()).spawn(move || watch(base)).map_err(|_| "no watch thread")?;
     Ok(())
+}
+
+/// LOCAL (re-pool), option B: who posts the title's submission jobs
+/// (`VICTORY_JOB_WATCH=1`). The submit thread's loop (+0x2481e90) takes jobs
+/// from a ring of 96 in its object (count at +0x1b30); a stub at +0x2481ecc
+/// (`mov rbx, rcx; movabs rdi, ...`) keeps the object's address, and a data
+/// breakpoint on the count on every thread names each writer and its stack.
+const JOB_SITE: usize = 0x2481ecc;
+const JOB_WAS: [u8; 13] = [0x48, 0x89, 0xcb, 0x48, 0xbf, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff];
+static JOB_OBJECT: AtomicUsize = AtomicUsize::new(0);
+
+/// `VICTORY_JOB_WATCH=1`.
+pub fn job_asked() -> bool {
+    std::env::var("VICTORY_JOB_WATCH").is_ok_and(|v| v.trim() == "1")
+}
+
+/// # Safety
+/// As [`apply`].
+#[cfg(windows)]
+pub unsafe fn apply_jobs(base: usize, near: impl Fn(usize) -> Option<usize>) -> Result<(), &'static str> {
+    use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, FlushInstructionCache};
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: inside the image.
+    if unsafe { std::slice::from_raw_parts((base + JOB_SITE) as *const u8, JOB_WAS.len()) } != JOB_WAS {
+        return Err("the submit loop's bytes are not the ones expected");
+    }
+    let stub = near(0x1000).ok_or("no memory for the job stub")?;
+    // SAFETY: fresh memory of ours; the image as documented.
+    unsafe {
+        let mut old = 0;
+        if VirtualProtect(stub as *const _, 0x1000, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err("Windows would not make the stub executable");
+        }
+        let mut code = JOB_WAS.to_vec();
+        code.extend_from_slice(&[0x48, 0x89, 0x0d]); // mov [rip+d], rcx
+        let d = (std::ptr::addr_of!(JOB_OBJECT) as i64) - (stub + code.len() + 4) as i64;
+        if i32::try_from(d).is_err() {
+            // The static is not within 2 GB: keep the address in the stub's page.
+            code.truncate(JOB_WAS.len());
+            code.extend_from_slice(&[0x48, 0x89, 0x0d]);
+            let d = (stub + 0x800) as i64 - (stub + code.len() + 4) as i64;
+            code.extend_from_slice(&(d as i32).to_le_bytes());
+            JOB_OBJECT.store(stub + 0x800 | 1, Ordering::Relaxed); // (low bit: indirect)
+        } else {
+            code.extend_from_slice(&(d as i32).to_le_bytes());
+        }
+        code.push(0xc3); // ret
+        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
+        FlushInstructionCache(GetCurrentProcess(), stub as *const _, code.len());
+        let p = base + JOB_SITE;
+        let rel = (stub as i64 - (p + 5) as i64) as i32;
+        let mut site = vec![0xe8];
+        site.extend_from_slice(&rel.to_le_bytes());
+        site.extend_from_slice(&[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        if VirtualProtect(p as *const _, site.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err("Windows would not make the code writable");
+        }
+        std::ptr::copy_nonoverlapping(site.as_ptr(), p as *mut u8, site.len());
+        VirtualProtect(p as *const _, site.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), p as *const _, site.len());
+        BASE.store(base, Ordering::Relaxed);
+        AddVectoredExceptionHandler(1, Some(on_exception));
+    }
+    std::thread::Builder::new().name("job watch".into()).spawn(move || job_watch(base)).map_err(|_| "no watch thread")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn job_watch(base: usize) {
+    let rel = |p: u64| if p as usize >= base && (p as usize) < base + 0x1000_0000 { format!("title+{:#x}", p as usize - base) } else { format!("{p:#x}") };
+    let object = || {
+        let o = JOB_OBJECT.load(Ordering::Relaxed);
+        if o & 1 != 0 {
+            // SAFETY: the stub's page, ours.
+            unsafe { std::ptr::read_volatile((o & !1) as *const usize) }
+        } else {
+            o
+        }
+    };
+    eprintln!("job watch: on");
+    let mut logged = 0;
+    let mut last_arm = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let mut shown = false;
+    let mut last_counts = [u32::MAX; 3];
+    let mut changes = 0;
+    let mut handler_first = false;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let obj = object();
+        if obj != 0 {
+            // SAFETY: the title's object, alive for the run.
+            let c = unsafe { [0x1b2c, 0x1b30, 0x1b34].map(|o| std::ptr::read_volatile((obj + o) as *const u32)) };
+            if c != last_counts && changes < 200 {
+                changes += 1;
+                eprintln!("job watch: fields 0x1b2c/30/34 {:?}; threads armed {}; hits {}", c, ARMED_THREADS.load(Ordering::Relaxed), HIT_COUNT.load(Ordering::Relaxed));
+                last_counts = c;
+            }
+        }
+        if obj != 0 && !std::mem::replace(&mut shown, true) {
+            eprintln!("job watch: object {obj:#x}, count {}", unsafe { std::ptr::read_volatile((obj + 0x1b30) as *const u32) });
+        }
+        if obj != 0 && last_arm.elapsed() >= std::time::Duration::from_millis(500) {
+            if !std::mem::replace(&mut handler_first, true) {
+                // Registered now, after the layer's own handlers: first in line.
+                // SAFETY: a plain registration of a handler of ours.
+                unsafe { windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(on_exception)) };
+            }
+            arm([(obj + 0x1b30) as u64, 0, 0, 0]);
+            last_arm = std::time::Instant::now();
+        }
+        let hits = HIT_COUNT.load(Ordering::Relaxed).min(HITS.len());
+        while logged < hits {
+            let h: Vec<u64> = HITS[logged].iter().map(|v| v.load(Ordering::Relaxed)).collect();
+            logged += 1;
+            let b = base as u64;
+            let stack: Vec<String> = h[5..].iter().enumerate().filter(|(_, p)| **p >= b && **p < b + 0x1000_0000).map(|(i, &p)| format!("[{i}]{}", rel(p))).collect();
+            eprintln!("job watch: count written at {} (thread {}), now {:#x}; stack {}", rel(h[0]), h[1], h[4] & 0xffff_ffff, stack.join(" "));
+        }
+    }
 }

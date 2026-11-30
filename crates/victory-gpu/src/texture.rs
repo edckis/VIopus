@@ -1246,7 +1246,13 @@ impl Staging {
         if alone && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
+        // Small textures are hashed instead of asked about
+        // (`VICTORY_TEXTURE_HASH_SMALL=<KiB>`, off by default): an asking costs
+        // some 0.1 ms whatever the texture's size, the hash of 64 KiB some 5
+        // us; 78 askings a frame came from texture refreshes, 7 ms a frame
+        // (timeline cmp), nearly all finding the texture as it was.
+        let hashed = hash_small() >= size;
+        if !alone && !hashed && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
@@ -1275,6 +1281,7 @@ impl Staging {
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
         if !alone
+            && !hashed
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
@@ -2370,4 +2377,10 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
     }
+}
+
+/// `VICTORY_TEXTURE_HASH_SMALL=<KiB>` in bytes (0: off; see `Staging::refresh_timed`).
+fn hash_small() -> usize {
+    static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| std::env::var("VICTORY_TEXTURE_HASH_SMALL").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0) << 10)
 }
