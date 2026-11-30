@@ -1044,6 +1044,14 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// A host compute library bound its own pipeline, root signature and heaps.
+    pub(crate) fn external_compute(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [usize::MAX; 2];
+        self.host_heaps_set = false;
+    }
+
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
         for &h in heaps {
@@ -1229,6 +1237,20 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
+    /// For a pass of ours that reads title memory by address
+    /// (`crate::hwcopy`): the directory and copies as this list's shaders
+    /// find them, and the view heap holding the copies' views and where in it
+    /// they start.
+    pub(crate) fn title_memory(&self, list: &HostList) -> Option<(crate::memory::Ready, ID3D12DescriptorHeap, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => crate::descriptor::heap(h as This).host(),
+        }?;
+        let ready = crate::memory::ready(list, heap, &[], &[], &[], crate::memory::Use::Reads, None)?;
+        let table = heap.gpu_handle(ready.base);
+        Some((ready, heap.heap.clone(), table))
+    }
+
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is set again.
@@ -1315,6 +1337,12 @@ impl State {
         use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == victory_shader::emit::USER_RTAS {
+            // The title's top level PC slot `slot` stands for, in 256-byte
+            // units (`crate::hwcopy`).
+            let (console, _) = crate::hwcopy::rtas_slot(slot);
+            return if dword == 0 { (console >> 8) as u32 } else { (console >> 40) as u32 };
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
@@ -1712,6 +1740,24 @@ impl State {
                         }
                         continue;
                     }
+                    if srv
+                        && (victory_shader::emit::SLOT_RTAS..victory_shader::emit::SLOT_RTAS + victory_shader::emit::RTAS_SLOTS)
+                            .contains(&slot)
+                    {
+                        // Ours: a PC top level of the title's (`crate::hwcopy`),
+                        // the one the shader's host words name for this slot.
+                        let (_, gpu) = crate::hwcopy::rtas_slot(slot - victory_shader::emit::SLOT_RTAS);
+                        // SAFETY: an open list; the structure lives while
+                        // lists that name it are on their way (`hwcopy`).
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
@@ -1775,6 +1821,19 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_RTAS_STATS {
+                    // Ours: the count of rays traced with `RayQuery` (`crate::hwcopy`).
+                    let gpu = crate::hwcopy::stats_gpu();
+                    // SAFETY: an open list; the buffer lives as long as the process.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootUnorderedAccessView(param, gpu);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -2859,6 +2918,31 @@ impl State {
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+            }
+        }
+        // A stage of the structure builder reads what the stage before it
+        // stored (the header's offsets, counters in scratch memory), and the
+        // console's own code between them is not a call the host sees: with
+        // no barrier the host card may run two stages at once
+        // ([`builder_barrier`]). The first dispatch after the builder's waits
+        // for it the same way.
+        if builder_barrier() {
+            static AFTER_BUILDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let builder = crate::pipeline::is_builder(self.pipeline as This);
+            let key = std::ptr::from_ref(list) as usize;
+            if builder || AFTER_BUILDER.load(Ordering::Relaxed) == key {
+                let barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                };
+                // SAFETY: an open list; a barrier that names no resource.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+                AFTER_BUILDER.store(if builder { key } else { 0 }, Ordering::Relaxed);
             }
         }
         // SAFETY: an open list with everything set.
@@ -4758,4 +4842,20 @@ mod record_hash_tests {
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
     }
+}
+
+/// Whether the structure builder's dispatches are kept apart by a barrier:
+/// `VICTORY_BVH_BARRIER=1`, off by default. Without it the stage that
+/// answers a structure's compacted size could read the structure's header
+/// before the stage building it had stored its node count: the title sized
+/// the clone's target from the smaller answer and the clone, which copies
+/// the node count the header holds by then, ran over the structures behind
+/// it (the room speckled and darkened indoors). Measured 2026-11-28 on the
+/// tree this comes from (the size answers as the title's read-back ring held
+/// them against the clones' lengths): clones longer than their target 165 of
+/// 1,543 -> 56 of 975, the frame rate the same within run variance; with
+/// `VICTORY_SLOT_COPY_LATE=1` as well, 0.
+fn builder_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BARRIER").is_some_and(|v| v == "1"))
 }

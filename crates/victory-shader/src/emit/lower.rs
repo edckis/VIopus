@@ -392,6 +392,11 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers whose loops walk ray-tracing structures (a node test
+    /// between the header and its last back edge, in reverse postorder).
+    walks: HashMap<usize, (usize, usize)>,
+    /// Whether the program traces rays ([`Self::traces_rays`]), once known.
+    rays: Option<bool>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
 }
@@ -2146,6 +2151,8 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            walks: HashMap::new(),
+            rays: None,
             abort: None,
         }
     }
@@ -2790,6 +2797,20 @@ impl<'a> Lower<'a> {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
+                let last = p.blocks[b]
+                    .preds
+                    .iter()
+                    .filter(|&&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q])
+                    .map(|&q| self.rpo[q])
+                    .max()
+                    .unwrap_or(self.rpo[b]);
+                let walks = order.iter().any(|&q| {
+                    (self.rpo[b]..=last).contains(&self.rpo[q])
+                        && p.blocks[q].insts.iter().any(|i| i.name().starts_with("image_bvh"))
+                });
+                if walks {
+                    self.walks.insert(b, (self.rpo[b], last));
+                }
             }
         }
         self.cur = self.s.entry;
@@ -3567,6 +3588,13 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+        let (slot, byte) = self.memory_slot(lo, hi, guard, store);
+        (self.memory_handle(slot), byte)
+    }
+
+    /// [`Self::memory`] up to the heap slot of the copy's view: the slot
+    /// and the byte in the view. Goes on in another block.
+    pub(super) fn memory_slot(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -3616,6 +3644,22 @@ impl<'a> Lower<'a> {
         let place = self.s.m.bin(c, Bin::Add, place, one);
         let k2 = k(self, 2);
         let place = self.s.m.bin(c, Bin::Shl, place, k2);
+        // What found it, in the two bits above the page's 24: a store (bit
+        // 31), a program that traces rays (bit 30); only with the switches
+        // that read them (`super::fault_marks`).
+        let marks = if super::fault_marks() {
+            u32::from(store) << 31 | u32::from(self.traces_rays()) << 30
+        } else {
+            0
+        };
+        let noted = if marks != 0 {
+            let marks = k(self, marks);
+            let c = self.cur;
+            self.s.m.bin(c, Bin::Or, page, marks)
+        } else {
+            page
+        };
+        let c = self.cur;
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         self.s.op(
@@ -3624,7 +3668,7 @@ impl<'a> Lower<'a> {
             Attr::NoUnwind,
             void,
             140,
-            &[faults, place, iu, page, iu, iu, iu, mask, align],
+            &[faults, place, iu, noted, iu, iu, iu, mask, align],
         );
         self.end_guarded(noting, &[]);
         let c = self.cur;
@@ -3637,14 +3681,83 @@ impl<'a> Lower<'a> {
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
-        (h, byte)
+        (slot, byte)
+    }
+
+    /// The raw view at heap slot `slot` of [`Self::memory_slot`].
+    pub(super) fn memory_handle(&mut self, slot: V) -> V {
+        self.memory_handle_at(slot, true)
+    }
+
+    /// Code that reads or writes title memory through the view at heap slot
+    /// `slot` ([`Self::memory_slot`]), made by `body` given the view: run
+    /// once per slot the wave's lanes name (a waterfall over
+    /// `WaveReadLaneFirst`), with that view the wave's. Given the view per
+    /// lane the host's compiler puts every load in a loop of its own around
+    /// a read of the view's descriptor, one after another (RADV/ACO: a
+    /// `global_load_dwordx4` became four such loops). What `body` makes is
+    /// used after the loop through a phi at the loop's latch.
+    ///
+    /// The loop holds its body. It first left to the body from its header,
+    /// so the host's compiler ran the body once, after the loop, for all
+    /// lanes, and took the first lane's view for every lane (the view is
+    /// declared uniform). Lanes whose page lies in another copy then read
+    /// and wrote the first lane's copy at their own offsets: of the builder's
+    /// starting stage, one thread a structure, the first row's header always
+    /// landed and the rows in other copies never did (trace of 2026-11-28:
+    /// row 0 119 of 119, rows 1 to 15 about 6 in 10; with the body in the
+    /// loop all of them, and the instances of the title's scene with a whole
+    /// structure went from 6 to 957).
+    /// In pixel shaders, whose helper lanes may take no part in wave
+    /// operations, the view is given per lane.
+    pub(super) fn memory_waterfall(&mut self, slot: V, body: impl FnOnce(&mut Self, V) -> Vec<V>) -> Vec<V> {
+        if self.s.pixel || !super::memory_waterfall() {
+            let h = self.memory_handle(slot);
+            return body(self, h);
+        }
+        // A loop that holds its body: each round the lanes still in it that
+        // name the first one's slot run the body and leave at the latch, the
+        // others go round again. (With the body after the loop, entered from
+        // the header, the host ran it once for all lanes with the first
+        // lane's view.)
+        let (header, inner) = (self.s.m.new_block(), self.s.m.new_block());
+        let (latch, exit) = (self.s.m.new_block(), self.s.m.new_block());
+        let c = self.cur;
+        self.s.m.terminate(c, Term::Br(header));
+        self.s.flags |= flags::WAVE_OPS;
+        let i32t = self.s.t.i32;
+        let first = self.s.op(header, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[slot]);
+        let mine = self.s.m.cmp(header, pred::EQ, slot, first);
+        self.s.m.terminate(header, Term::CondBr(mine, inner, latch));
+        self.cur = inner;
+        let h = self.memory_handle_at(first, false);
+        let made = body(self, h);
+        let end = self.cur;
+        self.s.m.terminate(end, Term::Br(latch));
+        let out = made
+            .into_iter()
+            .map(|v| {
+                let ty = self.s.m.type_of(v);
+                let (phi, none) = (self.s.m.phi(latch, ty), self.s.m.undef(ty));
+                self.s.m.set_phi(phi, vec![(v, end), (none, header)]);
+                phi
+            })
+            .collect();
+        self.s.m.terminate(latch, Term::CondBr(mine, exit, header));
+        self.cur = exit;
+        out
+    }
+
+    /// [`Self::memory_handle`]; `nonuniform`: lanes may name other slots
+    /// (a slot the wave shares, from `WaveReadLaneFirst`, is not).
+    pub(super) fn memory_handle_at(&mut self, slot: V, nonuniform: bool) -> V {
+        // The builder's threads read what others of the dispatch wrote (a
+        // refit climbs from children to parents): globally coherent.
+        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        self.s.heap_handle(self.cur, slot, false, nonuniform, (11 | 0x1000 | coherent, 0))
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -3747,21 +3860,27 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
-                self.write(inst, Reg::V(reg + k), x, guard);
+            let (slot, byte) = self.memory_slot(lo, hi, guard, false);
+            let xs = self.memory_waterfall(slot, |l, h| {
+                let c = l.cur;
+                let mask = l.s.m.i8((1u8 << n) - 1);
+                let r = l.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res,
+                    139,
+                    &[h, byte, iu, mask, align],
+                );
+                (0..n)
+                    .map(|k| {
+                        let x = l.s.m.extract(c, r, u32::from(k));
+                        l.as_int(x)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for (k, x) in xs.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
@@ -3769,15 +3888,18 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
-            let mut args = vec![h, byte, iu];
-            args.extend(&vals);
-            args.resize(3 + 4, iu);
-            args.push(self.s.m.i8((1u8 << n) - 1));
-            args.push(align);
+            let (slot, byte) = self.memory_slot(lo, hi, guard, true);
+            let mask = self.s.m.i8((1u8 << n) - 1);
             let at = self.begin_guarded(guard);
-            self.s
-                .op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            self.memory_waterfall(slot, |l, h| {
+                let mut args = vec![h, byte, iu];
+                args.extend(&vals);
+                args.resize(3 + 4, iu);
+                args.push(mask);
+                args.push(align);
+                l.s.op(l.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+                Vec::new()
+            });
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -3796,7 +3918,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard, true);
+        let (slot, byte) = self.memory_slot(lo, hi, guard, true);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
@@ -3818,17 +3940,17 @@ impl<'a> Lower<'a> {
             _ => return Err(name),
         };
         let at = self.begin_guarded(guard);
-        let was = match simple {
+        let was = self.memory_waterfall(slot, |l, h| match simple {
             Some((code, x)) => {
-                let code = self.s.m.i32(code);
-                self.s.op(
-                    self.cur,
+                let code = l.s.m.i32(code);
+                vec![l.s.op(
+                    l.cur,
                     "atomicBinOp.i32",
                     Attr::NoUnwind,
                     i32t,
                     78,
                     &[h, code, byte, iu, iu, x],
-                )
+                )]
             }
             None => {
                 // A float minimum or maximum has no atomic operation on
@@ -3836,9 +3958,9 @@ impl<'a> Lower<'a> {
                 // of itself and the value until no other thread got in
                 // between. Each failed pass means another one's succeeded;
                 // the limit only keeps a broken card from hanging.
-                let head = self.cur;
-                let mask = self.s.m.i8(1);
-                let first = self.s.op(
+                let head = l.cur;
+                let mask = l.s.m.i8(1);
+                let first = l.s.op(
                     head,
                     "rawBufferLoad.f32",
                     Attr::ReadOnly,
@@ -3846,22 +3968,22 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, byte, iu, mask, align],
                 );
-                let first = self.s.m.extract(head, first, 0);
-                let first = self.as_int(first);
-                let (pass, done) = (self.s.m.new_block(), self.s.m.new_block());
-                self.s.m.terminate(head, Term::Br(pass));
-                self.cur = pass;
-                let seen = self.s.m.phi(pass, i32t);
-                let n = self.s.m.phi(pass, i32t);
-                let (f32t, fv) = (self.s.t.f32, self.as_float(v));
-                let fseen = self.as_float(seen);
+                let first = l.s.m.extract(head, first, 0);
+                let first = l.as_int(first);
+                let (pass, done) = (l.s.m.new_block(), l.s.m.new_block());
+                l.s.m.terminate(head, Term::Br(pass));
+                l.cur = pass;
+                let seen = l.s.m.phi(pass, i32t);
+                let n = l.s.m.phi(pass, i32t);
+                let (f32t, fv) = (l.s.t.f32, l.as_float(v));
+                let fseen = l.as_float(seen);
                 // `dx.op.binary`: FMax 35, FMin 36.
                 let pick = if op == "fmin" { 36 } else { 35 };
-                let wanted = self
+                let wanted = l
                     .s
                     .op(pass, "binary.f32", Attr::ReadNone, f32t, pick, &[fseen, fv]);
-                let wanted = self.as_int(wanted);
-                let found = self.s.op(
+                let wanted = l.as_int(wanted);
+                let found = l.s.op(
                     pass,
                     "atomicCompareExchange.i32",
                     Attr::NoUnwind,
@@ -3869,20 +3991,20 @@ impl<'a> Lower<'a> {
                     79,
                     &[h, byte, iu, iu, seen, wanted],
                 );
-                let one = self.s.m.i32(1);
-                let n1 = self.s.m.bin(pass, Bin::Add, n, one);
-                let lost = self.s.m.cmp(pass, pred::NE, found, seen);
-                let limit = self.s.m.i32(1 << 16);
-                let more = self.s.m.cmp(pass, pred::IULT, n1, limit);
-                let again = self.s.m.bin(pass, Bin::And, lost, more);
-                self.s.m.terminate(pass, Term::CondBr(again, pass, done));
-                let zero = self.s.m.i32(0);
-                self.s.m.set_phi(seen, vec![(first, head), (found, pass)]);
-                self.s.m.set_phi(n, vec![(zero, head), (n1, pass)]);
-                self.cur = done;
-                found
+                let one = l.s.m.i32(1);
+                let n1 = l.s.m.bin(pass, Bin::Add, n, one);
+                let lost = l.s.m.cmp(pass, pred::NE, found, seen);
+                let limit = l.s.m.i32(1 << 16);
+                let more = l.s.m.cmp(pass, pred::IULT, n1, limit);
+                let again = l.s.m.bin(pass, Bin::And, lost, more);
+                l.s.m.terminate(pass, Term::CondBr(again, pass, done));
+                let zero = l.s.m.i32(0);
+                l.s.m.set_phi(seen, vec![(first, head), (found, pass)]);
+                l.s.m.set_phi(n, vec![(zero, head), (n1, pass)]);
+                l.cur = done;
+                vec![found]
             }
-        };
+        })[0];
         let was = self.end_guarded(at, &[(was, old)])[0];
         if let Some(reg) = back {
             self.write(inst, Reg::V(reg), was, None);
@@ -4405,6 +4527,15 @@ impl<'a> Lower<'a> {
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
     /// drivers (such as NVIDIA) do not fold `fcmp uno` away under fast-math.
+    /// Whether the program has a ray-tracing node test.
+    fn traces_rays(&mut self) -> bool {
+        if self.rays.is_none() {
+            let p = self.x.p;
+            self.rays = Some(p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))));
+        }
+        self.rays == Some(true)
+    }
+
     fn is_nan_f32(&mut self, f: V) -> V {
         let c = self.cur;
         let bits = self.as_int(f);
@@ -11634,6 +11765,27 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            // In programs that trace rays (`VICTORY_RT_NAN_KEEP=1`), a value with a NaN is not stored:
+            // the texel keeps what it held. A ray's hit read from a page of
+            // title memory the host had no copy of (zeros: a normal of
+            // length 0) gave NaNs, which the title's filters after the trace
+            // spread into black blocks over reflections; stored as 0 (as
+            // until TRANSLATOR_VERSION 11) they were still black tiles on
+            // windows and pictures, where the texel's last value is close.
+            let mut guard = guard;
+            if self.traces_rays() && super::rt_nan_keep() {
+                let mut any = self.s.m.bool(false);
+                for v in &vals {
+                    let nan = self.is_nan_f32(*v);
+                    any = self.s.m.bin(self.cur, Bin::Or, any, nan);
+                }
+                let on = self.s.m.bool(true);
+                let fine = self.s.m.bin(self.cur, Bin::Xor, any, on);
+                guard = Some(match guard {
+                    Some(g) => self.s.m.bin(self.cur, Bin::And, g, fine),
+                    None => fine,
+                });
+            }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -13209,6 +13361,12 @@ impl<'a> Lower<'a> {
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
         let limit = match super::loop_limit() {
+            // A walk through a ray-tracing structure that is not over after
+            // so many steps is one through a structure that is not right
+            // (pointers into memory that holds no nodes).
+            // (Past its limit a walk is given misses and so ends of itself
+            // ([`Self::walk_over`]); this is for one that does not.)
+            LOOP_LIMIT if self.walks.contains_key(&to) && super::walk_limit() > 0 => super::walk_limit().saturating_mul(4),
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
@@ -13223,6 +13381,30 @@ impl<'a> Lower<'a> {
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over
+    }
+
+    /// For a node test in native block `b`: whether the innermost walk
+    /// through a ray-tracing structure it is in (`walks`) has taken
+    /// [`super::walk_limit`] steps. From there on the test finds nothing, so
+    /// the title's walk empties its stack and ends with what it found: a
+    /// lane stopped by the loop limit left the program without writing its
+    /// result (reflections kept what their pixels held before).
+    pub(super) fn walk_over(&mut self, b: usize) -> Option<V> {
+        let at = *self.rpo.get(b)?;
+        let (&header, _) = self
+            .walks
+            .iter()
+            .filter(|&(_, &(lo, hi))| lo <= at && at <= hi)
+            .max_by_key(|&(_, &(lo, _))| lo)?;
+        if super::walk_limit() == 0 {
+            return None;
+        }
+        let count = self.counters.get(&header)?.0;
+        let limit = self.s.m.i32(super::walk_limit());
+        let c = self.cur;
+        let over = self.s.m.cmp(c, pred::IUGE, count, limit);
+        self.s.m.tag(over, Tag::Counter);
+        Some(over)
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

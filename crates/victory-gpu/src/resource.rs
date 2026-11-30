@@ -1276,12 +1276,62 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// The share of the card's local VRAM budget in use, in percent (cached for
+/// a tenth of a second via [`crate::host::now_ms`]).
+#[cfg(windows)]
+fn video_memory_percent() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tenth = crate::host::now_ms() / 100 + 1;
+    let last = LAST.load(Relaxed);
+    if last >> 8 == tenth {
+        return last & 0xff;
+    }
+    let pct = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .and_then(|[budget, used, ..]| (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(255) as u64))
+        .unwrap_or(0);
+    LAST.store((tenth << 8) | pct, Relaxed);
+    pct
+}
+
+/// How many of a streamed placed 2D texture's largest mips to skip so no side
+/// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: 1024, then 512 from 92 %
+/// of the VRAM budget and 256 from 97 %, after `VIctory-vitesse` 7ada43b6).
+/// Keeps 16 GB cards from filling VRAM and stalling thousands of textures.
+#[cfg(windows)]
+fn over_cap(desc: &ResourceDesc) -> u32 {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    if set == Some(0) {
+        return 0;
+    }
+    let max = set.unwrap_or_else(|| match video_memory_percent() {
+        0..92 => 1024,
+        92..97 => 512,
+        _ => 256,
+    });
+    let mut skip = 0u32;
+    while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
+        if skip + 1 >= u32::from(desc.mip_levels) {
+            break;
+        }
+        skip += 1;
+    }
+    skip
+}
+
 /// The level a host copy begins at for views that start at `first`: one the
-/// host can have as a texture's level 0 ([`read_from`]; block-compressed
-/// formats in whole blocks).
+/// host can have as a texture's level 0 ([`read_from`], [`over_cap`];
+/// block-compressed formats in whole blocks).
 #[cfg(windows)]
 fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
+    let first = first.max(over_cap(desc));
     if first == 0
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
@@ -1617,15 +1667,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // pick by index among them.
         let mut base = 0;
         let mut prefill = None;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
-            if first != u32::MAX {
-                base = base_level(&r.desc, first);
-            }
+            base = base_level(&r.desc, if first == u32::MAX { 0 } else { first });
             // The store has its larger levels: made whole at once.
-            if base > 0
+            if over_cap(&r.desc) == 0
+                && base > 0
                 && tiled.is_none()
                 && let Some(found) = stored_levels(r, first)
             {
@@ -2626,6 +2675,7 @@ pub(crate) fn first_shown(this: This) -> Option<u32> {
 /// A host copy made without memory of its own (`crate::tiles`), as a
 /// submission-time step of a list holds it.
 #[cfg(windows)]
+#[derive(Clone)]
 pub(crate) struct OnDemand(std::sync::Arc<HostTexture>);
 
 // SAFETY: the host texture is named only in queue calls, which any thread
@@ -3651,6 +3701,80 @@ mod tests {
             assert_eq!(total, 24_072, "format {format}");
             assert!(subresource(&desc, 8).is_none(), "format {format}");
         }
+    }
+
+    /// A list is recorded while a resident title texture is clean. Only then
+    /// does the title change it. The first use on the GPU must see the change.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a real D3D12 device"]
+    fn texture_changed_after_recording_reaches_same_submission() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let host = crate::host::host().expect("requires a real D3D12 host");
+        let null = std::ptr::null();
+        let desc = texture(4, 4, 28, 1);
+        let mut image = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0x400, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        let (data, _) = texture_memory(image).unwrap();
+        let size = footprint(&desc).unwrap().size as usize;
+        let write = |byte| {
+            crate::watch::writing(data as usize, size);
+            // SAFETY: this test owns the whole mapped title texture.
+            unsafe { std::ptr::write_bytes(data.cast_mut(), byte, size) };
+            crate::watch::wrote(data as usize, size);
+        };
+        write(0x36);
+        let texture = host_resource(image).unwrap();
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let rb_desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 1024, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut rb = None;
+        // SAFETY: plain D3D12 buffer descriptors.
+        unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap() };
+        let rb: ID3D12Resource = rb.unwrap();
+        let record = || {
+            let list = host.new_list().unwrap();
+            crate::texture::upload(&list, image, texture);
+            crate::list::ensure_state(&list, image, 0x800);
+            // SAFETY: open command list; both resources outlive its execution.
+            unsafe {
+                let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+                let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&rb),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: 4, Height: 4, Depth: 1, RowPitch: 256 } } } };
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
+            list.close();
+            list
+        };
+        let read = || {
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: execute() has waited for the copy; read only useful row bytes.
+            unsafe {
+                rb.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 1024 }), Some(&mut ptr)).unwrap();
+                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), 1024);
+                let pixels: Vec<_> = (0..4).flat_map(|row| bytes[row*256..row*256+16].iter().copied()).collect();
+                rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                pixels
+            }
+        };
+        for _ in 0..4 {
+            host.execute(&[&record()]);
+            if crate::texture::staged_state(image) == Some((true, false)) { break; }
+        }
+        assert_eq!(read(), vec![0x36; 64], "initial upload");
+        assert_eq!(crate::texture::staged_state(image), Some((true, false)), "list must see a clean texture at record time");
+        let already_recorded = record();
+        write(0xb9);
+        host.execute(&[&already_recorded]);
+        let pixels = read();
+        assert_eq!(pixels[0], 0xb9, "stale texel on the first submission after the title write");
+        assert!(pixels.iter().all(|&x| x == 0xb9));
+        drop(already_recorded);
+        slot::<Release>(image, 0x10)(image);
     }
 
     /// A 4x4 texture filled from a title buffer through our list and queue,

@@ -103,6 +103,36 @@ fn build() -> [u8; 32] {
         };
         bytes.extend_from_slice(&FORMAT.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
+        // (So is the limit of walks through ray-tracing structures; the
+        // default adds nothing, so caches made before it stay good.)
+        let walks = victory_shader::emit::walk_limit();
+        if walks != victory_shader::emit::DEFAULT_WALK_LIMIT {
+            bytes.extend_from_slice(b"walks");
+            bytes.extend_from_slice(&walks.to_le_bytes());
+        }
+        // (And the bound on the builder's clone program, likewise only
+        // when it is on.)
+        if victory_shader::ir::clone_bound() {
+            bytes.extend_from_slice(b"clone-bound");
+        }
+        // So are the waterfall over title memory and the NaN stores of
+        // programs that trace rays (both off by default: unset adds nothing).
+        if victory_shader::emit::memory_waterfall() {
+            bytes.extend_from_slice(b"waterfall");
+        }
+        if victory_shader::emit::rt_nan_keep() {
+            bytes.extend_from_slice(b"nan keep");
+        }
+        // The fault word's marks (`VICTORY_FAULT_STORES=1` or
+        // `VICTORY_FAULT_WINDOWS=1`; unset adds nothing).
+        if victory_shader::emit::fault_marks() {
+            bytes.extend_from_slice(b"fault marks");
+        }
+        // The hardware ray-tracing patch (`VICTORY_HWRT=2`) changes the
+        // trace programs it knows.
+        if victory_shader::ir::hwrt_patches() {
+            bytes.extend_from_slice(b"hwrt2");
+        }
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
         // So are the switches that pick the form of a wave64 program:

@@ -126,10 +126,120 @@ impl Inst {
     }
 }
 
+/// The console's program that clones a ray-tracing structure, with a bound
+/// on what it copies; `None` for any other program.
+///
+/// It copies `(total + 1) * 64` bytes from the source to the target, `total`
+/// being the dword at byte 4 of the source: the node count of a structure's
+/// header. The console only ever clones structures. Here a build that went
+/// wrong leaves a count of tens of millions in a header, and the clone that
+/// follows copies gigabytes over everything behind its target (of 1,083
+/// clones in a run 123 had a count over 64 MiB; the structures of the
+/// title's scene decayed from one of its scene changes to the next).
+///
+/// The program computes the byte count in `s26` (`s_lshl_b32 s26, s24, 6`,
+/// `s_add_i32 s26, s26, 64`) and its copy loop, entered at the second of
+/// three `s_nop`s, compares against it each round. The last two `s_nop`s
+/// become `s_lshr_b32 s27, s24, 20` (SCC: the count is 2^20 nodes, 64 MiB,
+/// or more) and `s_cselect_b32 s26, 0, s26`: such a clone ends after its
+/// first round (each thread's first 16 bytes, 256 KiB in all at most).
+///
+/// Only with [`clone_bound`].
+fn bound_clone(code: &[u8]) -> Option<Vec<u8>> {
+    const COUNT: [u32; 3] = [0x8F1A_8618, 0x811A_C01A, 0x7DA8_021A];
+    const NOP: u32 = 0xBF80_0000;
+    const BOUND: [u32; 2] = [0x901B_9418, 0x851A_1A80];
+    let word = |i: usize| code.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let at = (0..code.len() / 4).find(|&i| (0..3).all(|k| word(i + k) == Some(COUNT[k])))?;
+    // (The loop's head: its entry is the branch to the second nop.)
+    if (12..=14).any(|k| word(at + k) != Some(NOP)) {
+        return None;
+    }
+    let mut out = code.to_vec();
+    for (k, w) in BOUND.iter().enumerate() {
+        out[(at + 13 + k) * 4..(at + 14 + k) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    Some(out)
+}
+
+/// Whether the clone program is bounded ([`bound_clone`]):
+/// `VICTORY_BVH_CLONE_BOUND=1`, off by default. Part of the translation
+/// (the shader cache's key takes it).
+pub fn clone_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_CLONE_BOUND").is_some_and(|v| v == "1"))
+}
+
+/// Whether ray-tracing walks of programs the hardware ray-tracing patch
+/// knows are made with `RayQuery` against the host's PC copies of the
+/// title's structures (`VICTORY_HWRT=2`; see [`hwrt_patch`]).
+pub fn hwrt_patches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT").is_some_and(|v| v == "2"))
+}
+
+/// The hardware ray-tracing patch (`VICTORY_HWRT=2`): for a trace program
+/// it knows, a branch before the program's own walk to words after its end
+/// that walk the ray with `RayQuery` instead (an `image_bvh_intersect_ray`
+/// with `glc` set: `emit` `bvh_rayquery`) and go on where the walk ends; if
+/// the host has no PC copy of the ray's top level, back to the program's
+/// own walk. `None` for any other program.
+///
+/// Known so far, by their words (the console's XboxRayQuery walk compiled in,
+/// found by reading their code):
+///
+/// - `32ed072b9f845048` (wave32, coherent walk, a ray per lane): the ray's
+///   origin in v1-v3, direction v6 v9 v11, extent v4, the least distance 0
+///   (v16 holds 0 there), the top level's address in 256-byte units in
+///   s20:s21, ray flags 0, instance mask 0xd5. Its walk starts at 0x170 and
+///   leaves to 0xcc8, which reads v7 (not 0: hit), v4 (the hit distance)
+///   and v14 (the walk's steps; left as they are, 0). Every triangle commits
+///   (no any-hit work), the nearest kept.
+fn hwrt_patch(code: &[u8]) -> Option<Vec<u8>> {
+    const NOP: u32 = 0xBF80_0000;
+    let word = |at: usize| code.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let at_words = |at: usize, w: &[u32]| w.iter().enumerate().all(|(k, &x)| word(at + 4 * k) == Some(x));
+    // 32ed072b9f845048.
+    let known = at_words(0x158, &[0xD765_000D, 0x0001_00C1, 0x7E10_5506, 0x7E14_5509, 0x7E18_550B, NOP, 0xD51A_001B, 0x0001_030D, 0x7E28_02C1, 0x8706_8720])
+        && at_words(0x1C8, &[0xF198_9F07, 0x0000_1111, 0x0302_0104, 0x080B_0906, 0x0000_0C0A])
+        && at_words(0xCC8, &[0x7D8A_0E80])
+        && at_words(0xD00, &[0xBF81_0000])
+        && code.len().is_multiple_of(4);
+    if !known {
+        return None;
+    }
+    let (entry, walk, out) = (0x16C / 4, 0x170 / 4, 0xCC8 / 4);
+    let branch = |op: u32, from: usize, to: usize| 0xBF80_0000 | op << 16 | u32::from((to as i64 - from as i64 - 1) as i16 as u16);
+    let end = code.len() / 4;
+    let mut words: Vec<u32> = (0..end).map(|i| word(4 * i).unwrap_or(NOP)).collect();
+    words[entry] = branch(2, entry, end);
+    let mut stub = vec![
+        0xBEB0_0314, // s_mov_b32 s48, s20 (the top level >> 8, low)
+        0xBEB1_0315, // s_mov_b32 s49, s21 (high)
+        0xBEB2_0380, // s_mov_b32 s50, 0 (ray flags)
+        0xBEB3_03FF, 0x0000_00D5, // s_mov_b32 s51, 0xd5 (instance mask)
+        // image_bvh_intersect_ray (glc) v[17:20], [v16, v4, v1, v2, v3, v6, v9, v11, v8, v10, v12], s[48:51]
+        0xF198_BF07, 0x000C_1110, 0x0302_0104, 0x080B_0906, 0x0000_0C0A,
+        0x7D8A_2680, // v_cmp_ne_u32 vcc_lo, 0, v19 (made here)
+    ];
+    let at = end + stub.len();
+    stub.push(branch(6, at, walk)); // s_cbranch_vccz: the program's own walk
+    stub.push(0x7E0E_0311); // v_mov_b32 v7, v17 (hit)
+    stub.push(0x7E08_0312); // v_mov_b32 v4, v18 (distance)
+    let at = end + stub.len();
+    stub.push(branch(2, at, out)); // s_branch to the walk's end
+    words.extend(stub);
+    Some(words.iter().flat_map(|w| w.to_le_bytes()).collect())
+}
+
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    let bounded = clone_bound().then(|| bound_clone(code)).flatten();
+    let code = bounded.as_deref().unwrap_or(code);
+    let patched = if hwrt_patches() { hwrt_patch(code) } else { None };
+    let code = patched.as_deref().unwrap_or(code);
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
@@ -1783,6 +1893,47 @@ mod tests {
     fn build_words(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         build(&code, wave64, 256).unwrap()
+    }
+
+    /// The words [`bound_clone`] knows the clone program by, with the three
+    /// `s_nop`s of its loop's head 12 words on (made up around them).
+    fn clone_words() -> Vec<u32> {
+        let mut words = vec![S_ENDPGM; 4];
+        words.extend([0x8F1A_8618, 0x811A_C01A, 0x7DA8_021A]);
+        words.extend([S_ENDPGM; 9]);
+        words.extend([0xBF80_0000; 3]);
+        words.push(S_ENDPGM);
+        words
+    }
+
+    fn bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn the_clone_program_gets_its_bound_in_the_last_two_nops() {
+        let words = clone_words();
+        let out = bound_clone(&bytes(&words)).expect("the clone program");
+        let mut want = words.clone();
+        // (4: where the count's three words begin.)
+        (want[4 + 13], want[4 + 14]) = (0x901B_9418, 0x851A_1A80);
+        assert_eq!(out, bytes(&want));
+        // The first nop, the loop's entry, stays.
+        assert_eq!(want[4 + 12], 0xBF80_0000);
+    }
+
+    #[test]
+    fn other_programs_are_left_as_they_are() {
+        // No count.
+        assert_eq!(bound_clone(&bytes(&[S_ENDPGM; 24])), None);
+        // The count without the loop's nops where they should be.
+        let mut words = clone_words();
+        words[4 + 14] = S_ENDPGM;
+        assert_eq!(bound_clone(&bytes(&words)), None);
+        // Cut off before the nops; not a whole word at the end.
+        let words = clone_words();
+        assert_eq!(bound_clone(&bytes(&words[..4 + 13])), None);
+        assert_eq!(bound_clone(&bytes(&words)[..7]), None);
     }
 
     fn input(p: &Program, reg: Reg) -> Value {

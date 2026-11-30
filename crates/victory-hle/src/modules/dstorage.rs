@@ -230,7 +230,7 @@ extern "system" fn create_queue(
 /// The title asks for 32 MiB and stops if this fails.
 ///
 /// `VICTORY_DSTORAGE_STAGING_MB=<n>`: at least that much (codec-d/cool_fox
-/// 641835a4, which makes it 256 MiB by default, so multi-MB RPF chunks do
+/// 641835a4, which makes it 256 MiB by default, so multi-MB archive chunks do
 /// not starve the other cores); unset: what the title asks for.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1372,6 +1372,17 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// `VICTORY_BCPACK_ZERO=<n>` (diagnostics builds): BC<n> streams come out as
+/// zeros, to see what a picture owes to them. Read once.
+fn bcpack_zero() -> Option<u8> {
+    static SET: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            .then(|| std::env::var("VICTORY_BCPACK_ZERO").ok().and_then(|v| v.trim().parse::<u8>().ok()))
+            .flatten()
+    })
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -1417,6 +1428,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
+        Some(_) if bcpack_zero() == Some(bc) => {
+            out.fill(0);
+            Ok(out.len())
+        }
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),

@@ -250,6 +250,20 @@ fn card_limits() -> (u64, u64) {
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Bytes of title-memory-by-address (RT BVH) arenas placed in local VRAM.
+static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Local-VRAM buffer breakdown for the HUD: `[card_buffers_and_windows, bvh_arenas]`.
+pub(crate) fn vram_breakdown() -> [u64; 2] {
+    let bvh = BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed);
+    let win = WINDOW_CARD_BYTES.load(Ordering::Relaxed).saturating_sub(bvh);
+    let buf = CARD_BYTES[0].load(Ordering::Relaxed)
+        + CARD_BYTES[1].load(Ordering::Relaxed)
+        + win
+        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+    [buf, bvh]
+}
+
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
 /// (`VICTORY_CARD_ROOM_FOR_BUFFERS=1`; off by default).
@@ -5406,6 +5420,27 @@ fn fine() -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    // `VICTORY_WINDOW_LIST=<file>`: the windows (start, bytes, whether a
+    // list or slot holds them, unsized asks) written there each time.
+    static LIST: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    if let Some(file) = LIST.get_or_init(|| std::env::var_os("VICTORY_WINDOW_LIST")) {
+        let text: String = loose
+            .iter()
+            .map(|(&(start, bytes), s)| {
+                let used = s.used.load(Ordering::Relaxed);
+                let now = crate::host::moment();
+                format!(
+                    "{start:#x} {bytes} {} {} {} {} {}\n",
+                    Arc::strong_count(s),
+                    s.unsized_asks.load(Ordering::Relaxed),
+                    crate::host::references(&s.buffer),
+                    (now >> 32).saturating_sub(used >> 32),
+                    (now & 0xffff_ffff).saturating_sub(used & 0xffff_ffff)
+                )
+            })
+            .collect();
+        let _ = std::fs::write(file, text);
+    }
     cover(loose.keys().copied())
 }
 
@@ -5476,12 +5511,21 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+        host.uav_buffer(len).or_else(|| {
+            USED.fetch_sub(len, Ordering::Relaxed);
+            None
+        })
     } else {
+        if room {
+            USED.fetch_sub(len, Ordering::Relaxed);
+        }
         None
     };
     let buffer = match on_card {
-        Some(buffer) => buffer,
+        Some(buffer) => {
+            BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+            buffer
+        }
         None => host.shared_buffer(len)?.0,
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
@@ -5504,6 +5548,17 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let shadow = Arc::new(shadow);
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     Some(shadow)
+}
+
+/// The window outside buffers that holds the 64 KiB page at `start`
+/// whole, if one is there (the longest).
+pub(crate) fn window_over(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let from = start.saturating_sub(64 << 20);
+    map.range((from, 0)..=(start, u64::MAX))
+        .filter(|&(&(s, l), sh)| s <= start && s + l >= start + len && !sh.mapped)
+        .max_by_key(|&(&(_, l), _)| l)
+        .map(|(_, sh)| sh.clone())
 }
 
 /// Copies of title memory outside buffers, by (start, length).

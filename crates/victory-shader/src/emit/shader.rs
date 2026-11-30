@@ -103,10 +103,28 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// Hardware ray tracing (`VICTORY_HWRT=2`): root SRVs `t<SLOT_RTAS + k>` in
+/// [`ROOT_CBV_SPACE`], `k` below [`RTAS_SLOTS`], are PC top levels the host
+/// built from the title's (`victory_gpu::hwcopy`); user-data dword of kind
+/// [`USER_RTAS`], slot `k`, dword 0 and 1: the address of the title's top
+/// level that slot stands for, in 256-byte units, low and high (0: none).
+/// A program the translator traces with `RayQuery` takes the slot whose
+/// address is the one it was given.
+pub const SLOT_RTAS: u8 = 248;
+/// See [`SLOT_RTAS`].
+pub const RTAS_SLOTS: u8 = 4;
+/// See [`SLOT_RTAS`].
+pub const USER_RTAS: u32 = 0x110;
+/// The root UAV `u<SLOT_RTAS_STATS>` in [`ROOT_CBV_SPACE`] counts the rays
+/// a program traced with `RayQuery` (dword 0) and those left to its own
+/// walk (dword 1), lanes not waves (`victory_gpu::hwcopy`'s line).
+pub const SLOT_RTAS_STATS: u8 = 252;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// Inline ray tracing (`RayQuery`, DXR 1.1).
+    pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
     pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
@@ -247,6 +265,9 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Of [`Self::root_srvs`], those that are ray-tracing structures
+    /// ([`SLOT_RTAS`]).
+    pub root_rtas: Vec<u8>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -304,6 +325,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            root_rtas: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -417,6 +439,33 @@ impl Shader {
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
+        h
+    }
+
+    /// The handle of the root SRV of root parameter `slot` holding a
+    /// ray-tracing structure (`RaytracingAccelerationStructure`), `t<slot>`
+    /// in [`ROOT_CBV_SPACE`] ([`SLOT_RTAS`]).
+    pub fn root_rtas_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        // (Resource kind 16: a ray-tracing acceleration structure.)
+        let h = self.annotate(block, h, 16, 0);
+        self.root_srvs.push((slot, h));
+        self.root_rtas.push(slot);
         h
     }
 
@@ -676,15 +725,27 @@ impl Shader {
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
+                // (The structure type only for a program that has such a
+                // slot, the hardware ray-tracing patch's: every other
+                // program's metadata stays as it was.)
+                let rtas_u = (!self.root_rtas.is_empty()).then(|| {
+                    let rtas_ty = self
+                        .m
+                        .named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                    let rtas_p = self.m.ptr(rtas_ty);
+                    self.m.undef(rtas_p)
+                });
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                    let rtas = self.root_rtas.contains(&slot);
+                    let kind = if rtas { 16 } else { 11 };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
-                        Some(self.m.md_value(u)),
+                        Some(self.m.md_value(rtas_u.filter(|_| rtas).unwrap_or(u))),
                         Some(empty),
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, kind)),
                         Some(i32c(&mut self, 0)),
                         None,
                     ];
@@ -693,7 +754,7 @@ impl Shader {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
+                        dxil_kind: kind,
                     });
                 }
                 srvs = Some(self.m.md_node(list));

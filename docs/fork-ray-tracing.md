@@ -92,17 +92,107 @@ after it was given them as an unordered access view.
 | variable | does |
 |---|---|
 | `VICTORY_BVH_BUILDER=1` | the builder's stages run |
+| `VICTORY_MEMORY_WATERFALL=1` | title memory read by address, and the node test, take one copy's view for the wave in a loop over the lanes' copies (off: a view per lane; part of the translation) |
+| `VICTORY_WALK_LIMIT=<steps>` | walks through ray-tracing structures end after so many steps, 1024 measured (off: the stage's loop limit; part of the translation) |
+| `VICTORY_RT_NAN_KEEP=1` | programs that trace rays leave a texel as it was instead of storing a NaN (off; part of the translation) |
 | `VICTORY_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
 | `VICTORY_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
 | `VICTORY_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
 | `VICTORY_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
+| `VICTORY_BVH_CLONE_BOUND=1` | the builder's clone program stops after its first round when the header's node count is 2^20 or more (off; part of the translation) |
+| `VICTORY_BVH_COPY_WHOLE=1` | both sides of a compaction copy of a structure over 4 MiB are readied whole, up to 64 MiB a side (off) |
+| `VICTORY_FAULT_STORES=1` | a store that found no page gets its page past the cap in all (off) |
+| `VICTORY_FAULT_CAPS=<a frame>,<in all>` | pages taken from the faults of one frame and in all (128,2048; `128,16384` with the structures whole). A page is 64 KiB, held as title memory and as card memory: the default cap in all is at most 128 MB of each, `16384` at most 1 GB of each. The runs measured so far stayed under 2,900 pages (about 180 MB) |
+| `VICTORY_BVH_GEOMETRY=1` | before the builder unpacks a streamed structure's leaves, the index and vertex buffers its geometry records name are made ready (off). Without it most of those reads gave 0 in the builder's first frames and the structure kept leaves at zero or on one point: walls and floors rays go through |
+| `VICTORY_SLOT_COPY_LATE=1` | the title's copy of a structure's compacted size into its read-back memory is made once the list has run, not at submission (off). At submission it copied the slot's previous answer: the title reserved too little and the clone ran over the structures behind its target |
+| `VICTORY_BVH_BARRIER=1` | a barrier between the builder's dispatches and after the last (off) |
+| `VICTORY_FAULT_BUDGET=<pages>` | faulted pages kept in two queues (2Q) of that many, the oldest given back (0: the cap in all, as before) |
+| `VICTORY_FAULT_PERSIST=<frames>,<pages>` | a page that faulted in so many frames is taken past the cap, up to so many pages (off) |
+| `VICTORY_FAULT_WINDOWS=1` | pages that keep faulting inside a window of title memory get the window's copy (off) |
+| `VICTORY_BUILT_MB=<n>` | what is readied from a view the builder writes, a structure being built (4) |
+| `VICTORY_BVH_SWEEP=<frames>` | frames over which every page is looked at once (128) |
 | `VICTORY_MEMORY_CARD_MB` | the most of it on the card (4096) |
 | `VICTORY_MEMORY_DUMP=<folder>` | a file `go` there writes the arenas out (diagnostics) |
 | `VICTORY_UPLOAD_LOW=0`, `VICTORY_LENT_HEAP=0` | lists' upload memory above 2^40, no view heap for lists without one, as before |
 
 Every ten seconds the log has a line "title memory by address: ..." with pages,
 dispatches, faults and what came.
+
+## Hardware ray tracing (`VICTORY_HWRT`, experimental, off by default)
+
+The title walks its structures in compute code; the host card's own ray
+tracing is not used. `VICTORY_HWRT` is the start of a port to it: PC (DXR)
+copies of the title's structures, and `RayQuery` in place of a trace program's
+walk. It needs `VICTORY_BVH_BUILDER=1` and a card with DXR 1.1.
+
+| `VICTORY_HWRT` | |
+|---|---|
+| unset | nothing of this runs |
+| `1` | part 1 (avatarmanz, `hwrt.rs`): a PC copy of every bottom-level structure the title builds, built from the inputs the title hands its builder. Counted, not traced. Geometries whose indices are the console's packed stream (format `R16_TYPELESS`, more than half of them) are left out: no PC builder takes that stream |
+| `2` | (`hwcopy.rs`) PC copies made from what the title's builder wrote instead: bottom levels from the leaves of the console structure, top levels from its instance nodes. The trace program the translator has a patch for walks them with `RayQuery` |
+
+How `2` works:
+
+- **Bottom levels.** After each build, rehydration or update a pass copies the
+  structure's 64-byte header where the CPU reads it. A frame or two later the
+  header gives the number of leaves and where they lie; a pass reads the leaves
+  through the directory of title memory by address and writes triangles, and
+  the host's builder builds from those (a refit where the title updated).
+  Triangle `k` of leaf `i` is PC primitive `2i + k`, so a PC hit names its
+  console leaf.
+- **Top levels.** A pass turns the console's instance nodes into PC instance
+  descriptions (transform: the inverse of the node's world-to-object one; the
+  bottom level's PC copy looked up by its console address). PC instance `j` is
+  console instance node `j`.
+- **The translator** (`ir.rs` `hwrt_patch`, `emit/intersect.rs`
+  `bvh_rayquery`): a known trace program's walk loop is replaced by one
+  `RayQuery` against the PC top level (root SRV slots 248-251, picked by the
+  console address the program holds), and the committed hit is put back as the
+  console values the rest of the program reads (instance node pointer, leaf
+  pointer, distance, barycentrics). A top level with no PC copy falls back to
+  the program's own walk. Translations with the patch are cached apart.
+
+State, 2026-11-29 (RX 9070 XT, Linux, vkd3d-proton):
+
+- Some 98% of instances get a PC copy, for about 1.6 GB of the card's memory;
+  no lost device in the runs made.
+- **One program is patched (`32ed072b`), and it traced no rays in the world**
+  (the counter on root UAV 252, logged with the copies' state). So `2` changes
+  neither the picture nor the speed yet; it costs the copies.
+- Not done: the other trace programs (`e8c96235` costs the most card time),
+  non-opaque leaves (some 7%; they need the title's own test per candidate),
+  the packed index stream for `1`.
+- Measured with a per-pipeline timing of the card (on the tree this was made on): the six trace programs that run take
+  about 4 ms of a 90 ms frame on this PC, so the gain to be had is small next
+  to what the CPU spends preparing a frame.
+
+Diagnostics, all off: `VICTORY_BVH_LOG=1` (the title's builder calls, by kind,
+every 10 s, passed through unchanged), `VICTORY_HWRT_CHECK=1|2` (inputs of
+part 1 checked and logged), `VICTORY_HWRT_DRY=1` (part 1 without the build
+call), `VICTORY_HWRT_KEEP=<frames>` (how long a replaced PC structure is kept,
+8), `VICTORY_HWRT_TYPELESS_AS_UINT` (part 1: pass packed index streams as
+indices; faults RADV).
+
+## Broken structures: the three switches above together
+
+Run on 2026-11-29 (RX 9070 XT, Linux, 1080p, hands-off, the arenas dumped
+110 s in with `VICTORY_MEMORY_DUMP` and walked offline as a ray would), both
+with `VICTORY_FAULT_CAPS=128,16384`:
+
+| | unset | `VICTORY_BVH_GEOMETRY=1 VICTORY_SLOT_COPY_LATE=1 VICTORY_BVH_BARRIER=1` |
+|---|---|---|
+| bottom levels the instances name that are no structure at all (a garbage header) | 107 of 1,260 | 0 of 1,429 |
+| pointers past their structure's end | 5,635 | 6 |
+| child pointers of a kind that does not exist (`0xb...`) | 4,813 | 0 |
+| triangle nodes that are zeros | 824 | 0 |
+| box nodes that are zeros / without children | 198 / 225 | 71 / 92 |
+| child pointer 0 | 919 | 360 |
+| frame rate at the end | 6-9 fps | 16-17 fps |
+
+What it looks like without them: light through walls and floors, the sky
+reflected indoors, rooms speckled and darkened, huge triangles following the
+player. Not yet on by default: tested on one card, on Linux only.
 
 ## Known gaps
 

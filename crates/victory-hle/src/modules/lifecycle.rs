@@ -246,6 +246,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Keyboard and mouse controls (`VICTORY_PC_CONTROLS`): mouse look and
+    // the cursor held in the window.
+    if super::gameinput::pc_controls()
+        && let Some(answer) = super::gameinput::window::message(hwnd, message, wparam, lparam)
+    {
+        return answer;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -279,6 +286,8 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
+    // Before the window's thread is suspended and can no longer free it.
+    super::gameinput::free_cursor();
     let constrain = constrained().clone();
     let suspend = routines().clone();
     tracing::info!(
@@ -312,7 +321,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 
 /// Runs the constrained-change routines (constrained), then the suspend
 /// routines (quiesced), as the console does when it suspends a title.
-/// Grand Theft Auto VI's suspend routine waits for a state that only its
+/// The title's suspend routine waits for a state that only its
 /// constrained routine brings about; called alone it never returns.
 fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) {
     for &(_, routine, context) in constrain.iter().chain(suspend) {
@@ -377,6 +386,7 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    super::gameinput::free_cursor();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();

@@ -121,7 +121,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, RTAS_SLOTS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_RTAS, SLOT_RTAS_STATS, SLOT_STRIDES, USER_RTAS,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
@@ -313,6 +313,68 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+}
+
+/// The iteration count after which a loop that walks a ray-tracing
+/// structure is left (`lower.rs` `walks`), unless `VICTORY_SHADER_LOOP_LIMIT`
+/// sets every limit: `VICTORY_WALK_LIMIT=<steps>`; unset or 0: no limit of
+/// its own (off by default), the walk has its stage's loop limit as any
+/// other loop does. Part of the translation (the shader cache's key).
+///
+/// Rays sent through structures the builder did not get right (pointers
+/// into memory that holds no nodes: 600-2,000 such pages a frame) walked
+/// on to the limit of other compute loops, 4,096 steps, and held their
+/// whole wave there. RT, RX 9070 XT, 2026-11-26: cinematic 10.6 -> 13.6 fps
+/// with 1,024 (15.0 with 512), the world after it 15.9 -> 19.4. Past its
+/// limit a walk's node tests find nothing, so it ends of itself.
+pub const DEFAULT_WALK_LIMIT: u32 = 0;
+
+pub fn walk_limit() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_WALK_LIMIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_WALK_LIMIT)
+    })
+}
+
+/// Whether a by-address access that found no page marks the fault word with
+/// what found it, in the two bits above the page's 24: a store (bit 31), a
+/// program that traces rays (bit 30). The runtime needs the first for
+/// `VICTORY_FAULT_STORES=1` (a store's page is taken past the cap) and
+/// `VICTORY_FAULT_WINDOWS=1` (a store's page never gets a window's
+/// read-only copy), so either switch turns the marks on; unset, the fault
+/// word is the page alone, as before. Part of the translation.
+pub fn fault_marks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        ["VICTORY_FAULT_STORES", "VICTORY_FAULT_WINDOWS"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| v == "1"))
+    })
+}
+
+/// Whether title memory read by address (`lower.rs` `memory_waterfall`, and
+/// the ray-tracing node test) takes one copy's view for the wave in a loop
+/// over the lanes' copies (`VICTORY_MEMORY_WATERFALL=1`), or a view per lane
+/// (unset: as before). Per lane the host's compiler puts each load in a loop
+/// of its own, serialized: most of a trace's time on the card (RT world on an
+/// RX 9070 XT ~10 -> ~17.5 fps with the waterfall, 2026-11-26). Not in pixel
+/// shaders either way (helper lanes). Part of the translation.
+pub fn memory_waterfall() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_WATERFALL").is_some_and(|v| v == "1"))
+}
+
+/// Whether programs that trace rays leave a texel as it was where the value
+/// to store holds a NaN (`VICTORY_RT_NAN_KEEP=1`; unset: stored as it is, as
+/// before). A hit read from a page of title memory with no host copy (zeros,
+/// a normal of length 0) gave NaNs, which the title's filters after the
+/// trace spread into black blocks over reflections. Part of the translation.
+pub fn rt_nan_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NAN_KEEP").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

@@ -11,11 +11,18 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+
+mod layout;
+#[cfg(windows)]
+pub(crate) mod window;
+
+use layout::{Code, Layout, MouseStick, Wheel};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
@@ -113,6 +120,24 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The mouse since the last call ([`pc_controls`]); nothing while it is
+    /// not the title's.
+    fn mouse(&mut self) -> Mouse {
+        Mouse::default()
+    }
+}
+
+/// Mouse movement in counts (y down) and wheel notches (up positive) since
+/// the last look, and the mouse buttons held (virtual keys).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Mouse {
+    dx: i32,
+    dy: i32,
+    wheel: i32,
+    buttons: Vec<u8>,
+    /// The mouse is not the title's now (another window is in front, or
+    /// the cursor is freed): no movement, buttons or wheel come with it.
+    away: bool,
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -161,6 +186,159 @@ fn merged(a: PadState, b: PadState) -> PadState {
 /// own slot and a remapper's) from being two players.
 fn one_pad() -> bool {
     std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
+}
+
+/// Keyboard and mouse controls, `VICTORY_PC_CONTROLS=1` (off by default),
+/// read once. On, the stand-in pad follows a layout (`layout`, rebindable in
+/// `input.ini` beside the title's saves) whose built-in keys are the
+/// keyboard table above, with the left and right mouse buttons on the right
+/// and left triggers as well as C and Z, and the mouse turning the right
+/// stick together with I J K L; the title's window holds and hides the
+/// cursor (`window`; F1 frees it). Off, none of that runs: no file, no raw
+/// input, no cursor hold, the keyboard table as it always was.
+pub(crate) fn pc_controls() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PC_CONTROLS").is_some_and(|v| v == "1"))
+}
+
+/// The keyboard and mouse layout ([`pc_controls`]), loaded at first use.
+static LAYOUT: LazyLock<Layout> = LazyLock::new(load_layout);
+
+fn load_layout() -> Layout {
+    let (layout, problem) = layout_for(&crate::runtime::title().storage);
+    if let Some(problem) = problem {
+        tracing::warn!("{problem}; using the built-in keyboard and mouse layout");
+    }
+    layout
+}
+
+/// The layout in `input.ini` beside the title's storage folder `storage`
+/// (where its saves are), and what was wrong with it. A missing file is
+/// written with the built-in layout, whole or not at all; a file that
+/// cannot be read or has a line not understood counts as missing
+/// (built-in layout) but is left as it is. Logs name the file only.
+fn layout_for(storage: &Path) -> (Layout, Option<String>) {
+    if storage.as_os_str().is_empty() {
+        tracing::info!("no title data folder: built-in keyboard and mouse layout");
+        return (Layout::default(), None);
+    }
+    let path = storage.with_file_name("input.ini");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let (layout, notes) = Layout::parse(&text);
+            match notes.first() {
+                None => {
+                    tracing::info!("keyboard and mouse layout from input.ini");
+                    (layout, None)
+                }
+                Some(first) => {
+                    let count = notes.len();
+                    (
+                        Layout::default(),
+                        Some(format!(
+                            "input.ini: {count} line(s) not understood, first {first}"
+                        )),
+                    )
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match write_whole(&path, layout::DEFAULT) {
+                Ok(()) => {
+                    tracing::info!("input.ini written with the built-in keyboard and mouse layout");
+                    (Layout::default(), None)
+                }
+                Err(e) => (
+                    Layout::default(),
+                    Some(format!("input.ini not written ({:?})", e.kind())),
+                ),
+            }
+        }
+        Err(e) => (
+            Layout::default(),
+            Some(format!("input.ini not readable ({:?})", e.kind())),
+        ),
+    }
+}
+
+/// Writes `text` to `path` through a temporary file beside it, so a write
+/// that fails (a full disk, the process ending) leaves no cut-short file.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    let temporary = path.with_extension("ini.new");
+    let written = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        // The write's own error is the one reported; a temporary file that
+        // cannot be removed either is ignored when read.
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// Frees the cursor if the title's window holds it ([`pc_controls`]), for
+/// the ways the process ends, which no focus change reaches.
+pub(crate) fn free_cursor() {
+    #[cfg(windows)]
+    if pc_controls() {
+        window::free_cursor();
+    }
+}
+
+/// The keyboard and mouse's stand-in pad ([`pc_controls`]).
+struct KeyboardMouse {
+    layout: Layout,
+    stick: MouseStick,
+    wheel: Wheel,
+    /// When the last poll was (µs).
+    last_poll: u64,
+    /// The mouse was not the title's at the last poll ([`Mouse::away`]).
+    away: bool,
+    /// Mouse buttons held since the mouse came back, until let go.
+    held_back: Vec<u8>,
+}
+
+impl KeyboardMouse {
+    fn new(layout: Layout) -> KeyboardMouse {
+        KeyboardMouse {
+            layout,
+            stick: MouseStick::default(),
+            wheel: Wheel::default(),
+            last_poll: now(),
+            away: false,
+            held_back: Vec::new(),
+        }
+    }
+
+    /// The pad that `keys` and `mouse` make at `now` (µs).
+    fn pad(&mut self, keys: &[KeyState], mouse: &Mouse, now: u64) -> PadState {
+        if mouse.away {
+            // Notches still queued press nothing for the title in the background.
+            self.wheel = Wheel::default();
+        } else if self.away {
+            // The click that took the mouse back, or brought the window to
+            // the front, is not a trigger pull.
+            self.held_back.clone_from(&mouse.buttons);
+        }
+        self.away = mouse.away;
+        self.held_back.retain(|b| mouse.buttons.contains(b));
+        let mut held: Vec<Code> = keys.iter().map(|k| Code::from(k.virtual_key)).collect();
+        held.extend(
+            mouse
+                .buttons
+                .iter()
+                .filter(|b| !self.held_back.contains(b))
+                .map(|&b| Code::from(b)),
+        );
+        held.extend(self.wheel.update(mouse.wheel, now, self.layout.wheel_pulse));
+        let since = now.saturating_sub(self.last_poll).clamp(1_000, 100_000);
+        self.last_poll = now;
+        let stick = self.stick.update(
+            &self.layout.mouse,
+            mouse.dx,
+            mouse.dy,
+            Duration::from_micros(since),
+        );
+        self.layout.pad(&held, stick)
+    }
 }
 
 #[repr(C)]
@@ -361,6 +539,8 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
+    /// The keyboard and mouse's stand-in pad, only with [`pc_controls`].
+    pc: Option<Mutex<KeyboardMouse>>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -384,7 +564,13 @@ fn now() -> u64 {
 }
 
 impl Hub {
+    #[cfg(test)]
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+        Hub::new_pc(source, one_pad, None)
+    }
+
+    /// A hub, with the keyboard and mouse's stand-in pad by `layout` if given.
+    fn new_pc(source: Box<dyn Source>, one_pad: bool, layout: Option<Layout>) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -393,6 +579,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
             one_pad,
+            pc: layout.map(|layout| Mutex::new(KeyboardMouse::new(layout))),
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -413,7 +600,8 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, one_pad());
+        let layout = pc_controls().then(|| LAYOUT.clone());
+        let hub = Hub::new_pc(source, one_pad(), layout);
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -430,12 +618,30 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
+        if let Some(pc) = &self.pc {
+            self.poll_pc(pc);
+            return;
+        }
         let (pads, keys) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys())
         };
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        self.deliver(events);
+    }
+
+    /// [`Hub::poll`] with the keyboard and mouse's stand-in pad.
+    fn poll_pc(&self, pc: &Mutex<KeyboardMouse>) {
+        let (pads, keys, mouse) = {
+            let mut source = lock(&self.source);
+            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            (pads, source.keys(), source.mouse())
+        };
+        let stand_in = lock(pc).pad(&keys, &mouse, now());
+        let events = self
+            .state()
+            .poll_pc(&self.devices, self.one_pad, pads, keys, stand_in);
         self.deliver(events);
     }
 
@@ -495,6 +701,33 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        self.update(devices, FALLBACK, fallback, now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        events
+    }
+
+    /// [`State::poll`] with `stand_in` in place of the keyboard table's pad.
+    fn poll_pc(
+        &mut self,
+        devices: &[Device; DEVICES],
+        one_pad: bool,
+        pads: [Option<PadState>; PADS],
+        keys: Vec<KeyState>,
+        stand_in: PadState,
+    ) -> Vec<Event> {
+        let now = now();
+        let mut events = std::mem::take(&mut self.pending);
+        if one_pad {
+            let pad = pads.into_iter().flatten().fold(stand_in, merged);
+            self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
+            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            return events;
+        }
+        let any_pad = pads.iter().any(Option::is_some);
+        for (slot, pad) in pads.into_iter().enumerate() {
+            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+        }
+        let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1132,7 +1365,7 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SM_SWAPBUTTON,
     };
 
     use super::*;
@@ -1243,6 +1476,32 @@ mod host {
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
         }
+
+        fn mouse(&mut self) -> Mouse {
+            let (dx, dy, wheel, live) = super::window::take_mouse();
+            let ours = live && focused();
+            let buttons = if ours {
+                // The key state is of the physical buttons; the user's left
+                // click is the right one when the system swaps them.
+                // SAFETY: plain query.
+                let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+                super::layout::MOUSE_BUTTONS
+                    .into_iter()
+                    // SAFETY: plain queries.
+                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                    .map(|vk| super::layout::logical_button(vk, swapped))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Mouse {
+                dx,
+                dy,
+                wheel,
+                buttons,
+                away: !ours,
+            }
+        }
     }
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
@@ -1335,6 +1594,7 @@ mod tests {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
+        mouse: Mouse,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1349,6 +1609,9 @@ mod tests {
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
         }
+        fn mouse(&mut self) -> Mouse {
+            std::mem::take(&mut self.0.lock().unwrap().mouse)
+        }
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
@@ -1360,6 +1623,26 @@ mod tests {
         let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
         hub.poll();
         (hub, host)
+    }
+
+    /// A hub with the keyboard and mouse's stand-in pad ([`pc_controls`]).
+    fn fake_pc(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+        let host = Arc::new(Mutex::new(FakeHost::default()));
+        let hub = Hub::new_pc(
+            Box::new(Fake(Arc::clone(&host))),
+            one_pad,
+            Some(Layout::default()),
+        );
+        hub.poll();
+        (hub, host)
+    }
+
+    /// The newest reading of the stand-in pad.
+    fn stand_in(hub: &Hub) -> PadState {
+        match &hub.state().slots[FALLBACK].history.back().unwrap().value {
+            Value::Pad(p) => *p,
+            Value::Keys(_) => unreachable!(),
+        }
     }
 
     fn key(virtual_key: u8) -> KeyState {
@@ -1710,5 +1993,252 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    /// Without the switch the hub has no keyboard and mouse pad: the mouse
+    /// is never asked, and keys make the keyboard table's pad.
+    #[test]
+    fn the_switch_unset_keeps_the_keyboard_table() {
+        let (hub, host) = fake_with(true);
+        assert!(hub.pc.is_none());
+        let keys = vec![key(b'W'), key(b'L'), key(b'Z')];
+        let mouse = Mouse {
+            dx: 50,
+            dy: -50,
+            wheel: 1,
+            buttons: vec![0x01, 0x02],
+            away: false,
+        };
+        {
+            let mut host = host.lock().unwrap();
+            host.keys = keys.clone();
+            host.mouse = mouse.clone();
+        }
+        hub.poll();
+        assert_eq!(stand_in(hub), fallback(&keys));
+        assert_eq!(host.lock().unwrap().mouse, mouse, "the mouse was not read");
+    }
+
+    #[test]
+    fn pc_controls_add_the_mouse_to_the_stand_in_pad() {
+        let (hub, host) = fake_pc(true);
+        assert!(hub.pc.is_some());
+        // Left click and movement right: right trigger, camera right.
+        host.lock().unwrap().mouse = Mouse {
+            dx: 100,
+            buttons: vec![0x01],
+            ..Default::default()
+        };
+        hub.poll();
+        let pad = stand_in(hub);
+        assert_eq!((pad.right_trigger, pad.left_trigger), (1.0, 0.0));
+        assert!(pad.right_x > 0.2, "{pad:?}");
+        // Right click: left trigger.
+        host.lock().unwrap().mouse = Mouse {
+            buttons: vec![0x02],
+            ..Default::default()
+        };
+        hub.poll();
+        assert_eq!(stand_in(hub).left_trigger, 1.0);
+        // The keys of the keyboard table, as without the switch.
+        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+        host.lock().unwrap().keys = keys.clone();
+        for _ in 0..40 {
+            hub.poll();
+        }
+        assert_eq!(stand_in(hub), fallback(&keys));
+        // The keyboard device still sees the keys.
+        let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
+        assert_eq!(count(r), 4);
+        release(r);
+    }
+
+    #[test]
+    fn pc_controls_merge_a_host_pad_as_without_them() {
+        let (hub, host) = fake_pc(true);
+        let keys = vec![key(b'D'), key(b'Z')];
+        let pad = PadState {
+            buttons: A,
+            left_y: -0.5,
+            left_x: -0.2,
+            ..Default::default()
+        };
+        {
+            let mut host = host.lock().unwrap();
+            host.keys = keys.clone();
+            host.pads[2] = Some(pad);
+        }
+        hub.poll();
+        assert_eq!(stand_in(hub), merged(fallback(&keys), pad));
+    }
+
+    #[test]
+    fn pc_controls_without_one_pad_keep_the_stand_in_while_no_pad_is_there() {
+        let (hub, host) = fake_pc(false);
+        assert!(hub.state().slots[FALLBACK].connected);
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        assert!(!hub.state().slots[FALLBACK].connected);
+        host.lock().unwrap().pads[0] = None;
+        host.lock().unwrap().mouse = Mouse {
+            buttons: vec![0x01],
+            ..Default::default()
+        };
+        hub.poll();
+        assert!(hub.state().slots[FALLBACK].connected);
+        assert_eq!(stand_in(hub).right_trigger, 1.0);
+    }
+
+    /// An emptied or cut short input.ini (a failed write leaves one) keeps
+    /// every built-in key it does not name.
+    #[test]
+    fn an_empty_or_short_input_ini_keeps_the_built_in_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let file = dir.path().join("input.ini");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(layout_for(&storage), (Layout::default(), None));
+        std::fs::write(&file, "[mouse]\nsensitivity = 2.0\n").unwrap();
+        let (layout, problem) = layout_for(&storage);
+        assert_eq!(problem, None);
+        let keys: Vec<Code> = [b'W', b'C', b'I', 0x0D].map(Code::from).to_vec();
+        assert_eq!(
+            layout.pad(&keys, (0.0, 0.0)),
+            Layout::default().pad(&keys, (0.0, 0.0))
+        );
+        assert_eq!(layout.pad(&[0x01], (0.0, 0.0)).right_trigger, 1.0);
+    }
+
+    fn wheel_layout() -> Layout {
+        Layout::parse(&layout::DEFAULT.replace("LB = Q", "LB = Q, WheelUp")).0
+    }
+
+    /// Notches still queued when the mouse stops being the title's are
+    /// dropped: nothing stays pressed for it in the background.
+    #[test]
+    fn queued_wheel_notches_stop_when_the_mouse_goes_away() {
+        let mut pc = KeyboardMouse::new(wheel_layout());
+        let ms = |m: u64| m * 1000;
+        let lb = |pad: PadState| pad.buttons & LEFT_SHOULDER != 0;
+        let notches = Mouse {
+            wheel: 8,
+            ..Default::default()
+        };
+        assert!(lb(pc.pad(&[], &notches, ms(0))));
+        let away = Mouse {
+            away: true,
+            ..Default::default()
+        };
+        assert!(!lb(pc.pad(&[], &away, ms(20))));
+        for t in (40..3000).step_by(20) {
+            assert!(
+                !lb(pc.pad(&[], &Mouse::default(), ms(t))),
+                "pressed at {t} ms"
+            );
+        }
+        // Without going away the queue plays out as before.
+        let mut pc = KeyboardMouse::new(wheel_layout());
+        assert!(lb(pc.pad(&[], &notches, ms(0))));
+        let presses = (20..3000)
+            .step_by(20)
+            .map(|t| lb(pc.pad(&[], &Mouse::default(), ms(t))))
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|w| !w[0] && w[1])
+            .count();
+        assert_eq!(presses, 7);
+    }
+
+    /// The click that takes the mouse back (or brings the window to the
+    /// front) is not a trigger pull; the next click is.
+    #[test]
+    fn the_click_that_takes_the_mouse_back_pulls_no_trigger() {
+        let mut pc = KeyboardMouse::new(Layout::default());
+        let at = |buttons: Vec<u8>, away: bool| Mouse {
+            buttons,
+            away,
+            ..Default::default()
+        };
+        assert_eq!(pc.pad(&[], &at(vec![0x01], false), 0).right_trigger, 1.0);
+        assert_eq!(pc.pad(&[], &at(vec![], true), 8_000).right_trigger, 0.0);
+        // Back, with the click still down: held through, then let go.
+        for t in [16_000, 24_000, 32_000] {
+            let pad = pc.pad(&[], &at(vec![0x01, 0x02], false), t);
+            assert_eq!((pad.left_trigger, pad.right_trigger), (0.0, 0.0), "{t}");
+        }
+        assert_eq!(
+            pc.pad(&[], &at(vec![0x02], false), 40_000).left_trigger,
+            0.0
+        );
+        assert_eq!(pc.pad(&[], &at(vec![], false), 48_000).left_trigger, 0.0);
+        let pad = pc.pad(&[], &at(vec![0x01, 0x02], false), 56_000);
+        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 1.0));
+        // Keys are never held back: C pulls the trigger even then.
+        pc.pad(&[], &at(vec![], true), 64_000);
+        let pad = pc.pad(&[key(b'C')], &at(vec![0x01], false), 72_000);
+        assert_eq!(pad.right_trigger, 1.0);
+    }
+
+    #[test]
+    fn a_missing_input_ini_is_written_with_the_built_in_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let (layout, problem) = layout_for(&storage);
+        assert_eq!((layout, problem), (Layout::default(), None));
+        let file = dir.path().join("input.ini");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), layout::DEFAULT);
+        assert!(!dir.path().join("input.ini.new").exists());
+        // Read back as it was written.
+        assert_eq!(layout_for(&storage), (Layout::default(), None));
+    }
+
+    #[test]
+    fn input_ini_rebinds_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let text = layout::DEFAULT.replace("RT = C, Mouse1", "RT = Space");
+        std::fs::write(dir.path().join("input.ini"), &text).unwrap();
+        let (layout, problem) = layout_for(&storage);
+        assert_eq!(problem, None);
+        assert_eq!(layout.pad(&[0x20], (0.0, 0.0)).right_trigger, 1.0);
+        assert_eq!(layout.pad(&[0x01], (0.0, 0.0)).right_trigger, 0.0);
+    }
+
+    #[test]
+    fn a_bad_or_unreadable_input_ini_gives_the_built_in_layout_and_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let file = dir.path().join("input.ini");
+        let bad = "[foot]\nRT = Space\nLT = Nope\nWho = Q\n";
+        std::fs::write(&file, bad).unwrap();
+        let (layout, problem) = layout_for(&storage);
+        assert_eq!(layout, Layout::default());
+        let problem = problem.unwrap();
+        assert!(
+            problem.contains("2 line(s)") && problem.contains("line 3"),
+            "{problem}"
+        );
+        assert!(
+            !problem.contains(&*dir.path().to_string_lossy()),
+            "no path: {problem}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            bad,
+            "never overwritten"
+        );
+        // Not text.
+        std::fs::write(&file, [0xFF, 0xFE, 0x00]).unwrap();
+        let (layout, problem) = layout_for(&storage);
+        assert_eq!(layout, Layout::default());
+        assert!(problem.unwrap().contains("not readable"));
+        assert_eq!(std::fs::read(&file).unwrap(), [0xFF, 0xFE, 0x00]);
+    }
+
+    #[test]
+    fn no_title_data_folder_reads_and_writes_nothing() {
+        assert_eq!(layout_for(Path::new("")), (Layout::default(), None));
+        assert!(!Path::new("input.ini").exists());
     }
 }
