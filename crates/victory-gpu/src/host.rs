@@ -9979,6 +9979,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        self.reserve_video_memory();
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -10102,9 +10103,45 @@ impl Host {
                 last[1] >> 20,
                 last[2] >> 20
             );
+            self.reserve_video_memory();
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// VIopus (from ReVIctory, `VICTORY_VRAM_RESERVE`, on; `0`: none): ask
+    /// the system to keep for this process all of the card's own memory it
+    /// offers for reservation (`SetVideoMemoryReservation`), so programs
+    /// started while the title runs (a browser, a chat program) take their
+    /// room from elsewhere first and our textures are not moved to the PC's
+    /// memory. Asked again when the budget changes; a reservation is a floor
+    /// for the system's trimming, not memory taken.
+    pub(crate) fn reserve_video_memory(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VICTORY_VRAM_RESERVE").map_or(true, |v| v.trim() != "0")) {
+            return;
+        }
+        let Some(adapter) = self.adapter.as_ref() else {
+            return;
+        };
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: a plain query that fills our structure.
+        if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own) }.is_err() {
+            return;
+        }
+        let want = own.AvailableForReservation;
+        if want == 0 || want.abs_diff(own.CurrentReservation) < (64 << 20) {
+            return;
+        }
+        // SAFETY: at most what the system offers, on a live adapter.
+        match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, want) } {
+            Ok(()) => tracing::info!(
+                reserved_mb = want >> 20,
+                budget_mb = own.Budget >> 20,
+                "reserved the card's own memory for this process (VICTORY_VRAM_RESERVE)"
+            ),
+            Err(e) => tracing::warn!(error = %e, want_mb = want >> 20, "could not reserve the card's memory (VICTORY_VRAM_RESERVE)"),
+        }
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
@@ -10136,7 +10173,7 @@ impl Host {
             return;
         };
         tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved",
             when,
             own[0] >> 20,
             own[1] >> 20,
