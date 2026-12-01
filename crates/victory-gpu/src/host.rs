@@ -5084,7 +5084,13 @@ impl Host {
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
-        {
+        // LOCAL (re-pool), native-memory port piece 4 (`VICTORY_LAND_AFTER_TELL=1`, only
+        // with `VICTORY_LAND_TITLE_WINS=1`): the title is told first, what the card
+        // wrote is merged after (the title's CPU touched nearly none of it in run
+        // landtouch: 9 writes, kept by the three-way merge; our own readers wait for
+        // the ranges as before, closed until `copy_back_done`).
+        let after_tell = land_after_tell();
+        if !after_tell {
             let flights: Vec<&Flight> = items
                 .iter()
                 .filter_map(|l| match l {
@@ -5092,6 +5098,15 @@ impl Host {
                     _ => None,
                 })
                 .collect();
+            self.relay_merge(&flights, fetch, landing, &mut stage);
+        }
+        self.relay_tell(items, fetch, landing, stage, after_tell);
+    }
+
+    /// [`relay_land`]'s merge of what the flights' shaders wrote.
+    fn relay_merge(&self, given: &[&Flight], fetch: &mut Option<RelayFetch>, landing: std::time::Instant, stage: &mut crate::timeline::Span) {
+        {
+            let flights: Vec<&Flight> = given.to_vec();
             if !flights.is_empty() {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
@@ -5140,10 +5155,16 @@ impl Host {
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
             }
         }
+    }
+
+    /// [`relay_land`]'s telling: read-backs, bottom-of-pipe writes and
+    /// signals in order; with `after_tell` the merge comes after them.
+    fn relay_tell(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>, landing: std::time::Instant, mut stage: crate::timeline::Span, after_tell: bool) {
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
+        let mut held: Vec<Flight> = Vec::new();
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
@@ -5152,16 +5173,20 @@ impl Host {
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
-                    if let Some(card) = flight.card {
-                        self.card_done(card);
+                    if after_tell {
+                        held.push(flight);
+                    } else {
+                        if let Some(card) = flight.card {
+                            self.card_done(card);
+                        }
+                        if let Some(own) = flight.own {
+                            own.landed();
+                        }
+                        for detached in &mut flight.lists {
+                            detached.release_tables();
+                        }
+                        landed.push((flight.lists, flight.order));
                     }
-                    if let Some(own) = flight.own {
-                        own.landed();
-                    }
-                    for detached in &mut flight.lists {
-                        detached.release_tables();
-                    }
-                    landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
@@ -5173,6 +5198,24 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
+        }
+        if after_tell && !held.is_empty() {
+            {
+                let flights: Vec<&Flight> = held.iter().collect();
+                self.relay_merge(&flights, fetch, landing, &mut stage);
+            }
+            for mut flight in held {
+                if let Some(card) = flight.card {
+                    self.card_done(card);
+                }
+                if let Some(own) = flight.own {
+                    own.landed();
+                }
+                for detached in &mut flight.lists {
+                    detached.release_tables();
+                }
+                landed.push((flight.lists, flight.order));
+            }
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
@@ -11545,4 +11588,17 @@ fn prep_worker() {
             );
         }
     }
+}
+
+/// LOCAL (re-pool): `VICTORY_LAND_AFTER_TELL=1` with `VICTORY_LAND_TITLE_WINS=1`.
+fn land_after_tell() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_LAND_AFTER_TELL").is_some_and(|v| v == "1");
+        if on && !crate::safecopy::title_wins() {
+            tracing::warn!("VICTORY_LAND_AFTER_TELL=1 needs VICTORY_LAND_TITLE_WINS=1: off");
+            return false;
+        }
+        on
+    })
 }
