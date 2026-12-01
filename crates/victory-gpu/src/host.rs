@@ -3426,7 +3426,48 @@ pub(crate) fn settle_for_fence() {
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
+/// VIopus (`VICTORY_RELAY_TIDY=1`, off: no gain measured; only with
+/// `VICTORY_LAND_AFTER_TELL=1`): the relay leaves what is tidied after a
+/// landing (the landed lists' dynamic descriptor slots given back, what
+/// waited for the flights dropped) to the helper thread, and tells the
+/// submitting thread the line moved without it. Timeline tl\now (2026-12-01):
+/// that tidying, ~7 ms a frame on the relay before `LINE_LANDED`, was the
+/// largest cause of the card standing idle ("landing: ranges done with").
+fn relay_tidy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RELAY_TIDY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Landed flights' lists the helper still gives the tables of back
+/// ([`relay_tidy`]), oldest first.
+static TIDY: std::sync::Mutex<Tidy> = std::sync::Mutex::new(Tidy(Vec::new()));
+
+struct Tidy(Vec<(Vec<crate::list::Detached>, Vec<usize>)>);
+
+// SAFETY: as [`Line`]'s landed lists: host lists nothing records into,
+// touched under the lock.
+unsafe impl Send for Tidy {}
+
+/// [`relay_tidy`]'s part on the helper thread: tables given back, the lists
+/// into the landed line, what waited for the finished flights dropped.
+fn tidy() {
+    let tidied: Vec<_> = std::mem::take(&mut TIDY.lock().unwrap_or_else(|e| e.into_inner()).0);
+    if tidied.is_empty() {
+        return;
+    }
+    let mut ready = Vec::with_capacity(tidied.len());
+    for (mut lists, order) in tidied {
+        for detached in &mut lists {
+            detached.release_tables();
+        }
+        ready.push((lists, order));
+    }
+    line().landed.extend(ready);
+    bury(FINISHED.load(Ordering::Acquire));
+}
+
 fn land() {
+    tidy();
     let landed: Vec<_> = {
         let mut line = line();
         let n = line.landed.len().saturating_sub(bury_lag() as usize);
@@ -5204,12 +5245,17 @@ impl Host {
                 let flights: Vec<&Flight> = held.iter().collect();
                 self.relay_merge(&flights, fetch, landing, &mut stage);
             }
+            let tidy = relay_tidy();
             for mut flight in held {
                 if let Some(card) = flight.card {
                     self.card_done(card);
                 }
                 if let Some(own) = flight.own {
                     own.landed();
+                }
+                if tidy {
+                    TIDY.lock().unwrap_or_else(|e| e.into_inner()).0.push((flight.lists, flight.order));
+                    continue;
                 }
                 for detached in &mut flight.lists {
                     detached.release_tables();
@@ -5219,7 +5265,9 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
-            bury(last);
+            if !(after_tell && relay_tidy()) {
+                bury(last);
+            }
         }
         stage.next("landing: the rest");
         self.log_messages();
