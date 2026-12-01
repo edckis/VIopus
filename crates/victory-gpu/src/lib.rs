@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 pub mod mapowner;
+pub(crate) mod landtouch;
 mod ambient;
 #[cfg(windows)]
 mod lightprobe;

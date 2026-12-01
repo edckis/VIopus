@@ -5018,6 +5018,7 @@ impl Host {
             let titles: Vec<(usize, usize)> =
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
             let jobs = land::jobs(&titles);
+            crate::landtouch::before(&titles);
             let put = std::sync::atomic::AtomicU64::new(0);
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
@@ -5040,6 +5041,7 @@ impl Host {
                 land::spent(land::stat::CARD_ALL, working);
             });
             land::count(land::stat::JOBS, jobs.len() as u64);
+            crate::landtouch::after(&titles);
             written = put.into_inner();
         } else {
             let mut title = Vec::new();

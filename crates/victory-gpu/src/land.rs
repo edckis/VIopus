@@ -364,6 +364,9 @@ pub(crate) type Piece = (u64, usize, usize);
 /// of the same memory, and what overlapped came down and was merged twice.
 /// Each with the number of the piece given that it begins with.
 pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
+    for &(_, at, len) in pieces {
+        crate::mapowner::landed(at, len);
+    }
     let mut order: Vec<usize> = (0..pieces.len()).collect();
     order.sort_by_key(|&i| pieces[i].1 / BLOCK);
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(order.len());

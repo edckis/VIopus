@@ -24,6 +24,9 @@ struct State {
     ranges: Vec<Vec<(usize, usize)>>,
     /// Who of ours guarded blocks below 4 GiB: our call chain -> blocks.
     guarders: HashMap<[usize; 10], u64>,
+    /// Bytes landed (copied back from the card) by the chain that mapped
+    /// them (`u32::MAX`: none told of), and pieces.
+    landed: HashMap<u32, [u64; 2]>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -91,6 +94,19 @@ pub(crate) fn guarding(from: usize, to: usize) {
     *s.guarders.entry(chain).or_insert(0) += (to - from) as u64;
 }
 
+/// The card's writes `[at, at + len)` are being landed in title memory.
+pub(crate) fn landed(at: usize, len: usize) {
+    if !on() {
+        return;
+    }
+    let Ok(mut s) = STATE.try_lock() else { return };
+    let s = s.get_or_insert_with(State::default);
+    let id = s.owner.get(&((at >> 16) as u64)).copied().unwrap_or(u32::MAX);
+    let e = s.landed.entry(id).or_insert([0; 2]);
+    e[0] += len as u64;
+    e[1] += 1;
+}
+
 /// The log line (`crate::copystat::log`).
 pub(crate) fn log() {
     static ONCE_BASE: AtomicBool = AtomicBool::new(false);
@@ -108,6 +124,12 @@ pub(crate) fn log() {
         .take(12)
         .map(|&i| format!("faults {} mapped {} MB in {} calls by {:x?} at {:x?}", s.counts[i][0], s.counts[i][1] >> 20, s.counts[i][2], s.chains[i], s.ranges[i]))
         .collect();
+    let mut l: Vec<(&u32, &[u64; 2])> = s.landed.iter().collect();
+    l.sort_by_key(|(_, n)| std::cmp::Reverse(n[0]));
+    for (id, n) in l.iter().take(6) {
+        let who = s.chains.get(**id as usize).map_or("no mapping told of".to_string(), |c| format!("{c:x?} (first ranges {:x?})", &s.ranges[**id as usize][..s.ranges[**id as usize].len().min(3)]));
+        tracing::info!("map owner: landed {} MB in {} pieces since the start into memory mapped by {who}", n[0] >> 20, n[1]);
+    }
     let mut g: Vec<(&[usize; 10], &u64)> = s.guarders.iter().collect();
     g.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
     for (chain, n) in g.iter().take(8) {
