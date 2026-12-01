@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 #[cfg(windows)]
+pub mod mapowner;
 mod ambient;
 #[cfg(windows)]
 mod lightprobe;

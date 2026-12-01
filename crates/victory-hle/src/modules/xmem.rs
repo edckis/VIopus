@@ -1360,6 +1360,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     if std::env::var_os("VICTORY_MAP_CALLERS").is_some_and(|v| v == "1") {
         map_callers(n, pages.as_deref());
     }
+    if victory_gpu::mapowner::on() {
+        victory_gpu::mapowner::mapped(base, n * PAGE, chain6());
+    }
     if port_on()
         && let Some(pages) = &pages
     {
@@ -1430,6 +1433,12 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
             .collect();
         if wanted.iter().all(|w| w.0 % PAGE == 0) {
+            if victory_gpu::mapowner::on() {
+                let chain = chain6();
+                for w in &wanted {
+                    victory_gpu::mapowner::mapped(w.0, PAGE, chain);
+                }
+            }
             return scatter(&wanted).into();
         }
     }
@@ -2854,4 +2863,16 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
     }
+}
+
+/// LOCAL (re-pool): the caller's call chain, six return addresses (`victory_gpu::mapowner`).
+fn chain6() -> [usize; 6] {
+    let mut frames = [std::ptr::null_mut(); 6];
+    // SAFETY: room for six frames.
+    let n = unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(2, 6, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let mut out = [0usize; 6];
+    for (o, f) in out.iter_mut().zip(&frames[..n as usize]) {
+        *o = *f as usize;
+    }
+    out
 }

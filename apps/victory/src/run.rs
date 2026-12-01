@@ -272,6 +272,17 @@ pub fn run(
             Err(why) => println!("look before: not patched: {why}"),
         }
     }
+    // LOCAL (re-pool), native-memory port piece 2: command-block wait lists checked before walking.
+    #[cfg(windows)]
+    if execute && victory_loader::tagguard::asked() {
+        let size = image.info().size_of_image as usize;
+        let base = image.base();
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        match unsafe { victory_loader::tagguard::apply(base, |len| victory_loader::frames_ahead::near_pub(base, size, len)) } {
+            Ok(n) => println!("tag guard: {n} wait-list walks check their nodes"),
+            Err(why) => println!("tag guard: not patched: {why}"),
+        }
+    }
     // LOCAL (re-pool), option B: who posts the title's submission jobs.
     #[cfg(windows)]
     if execute && victory_loader::tagwatch::job_asked() {

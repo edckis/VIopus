@@ -260,6 +260,18 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
+    // Priorities (`VICTORY_OUR_PRIORITY=1`, off by default), whatever the
+    // processor: the submitting thread highest, the threads it shares its
+    // work with above normal. On a processor of one kind of core nothing
+    // below was asked, so these stayed normal while the title's job workers
+    // run at the highest (ReVIctory's finding on a 5800X3D: 3-5 %; ours, a
+    // 9800X3D, has one kind too).
+    if our_priority() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+        let p = if what == "victory-submit" { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL };
+        // SAFETY: our own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), p) };
+    }
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
         return;
@@ -331,4 +343,10 @@ mod tests {
         assert_eq!(fast_sets(&sets, true), (0..16).collect::<Vec<_>>());
         assert_eq!(fast_sets(&sets, false), (0..16).collect::<Vec<_>>());
     }
+}
+
+/// `VICTORY_OUR_PRIORITY=1` (see [`ask`]).
+fn our_priority() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OUR_PRIORITY").is_some_and(|v| v == "1"))
 }
