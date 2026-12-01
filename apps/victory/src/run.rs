@@ -283,6 +283,23 @@ pub fn run(
             Err(why) => println!("tag guard: not patched: {why}"),
         }
     }
+    // LOCAL (re-pool), native-memory port piece 3: the title's command-block pool
+    // (base at title+0x75df1b8, size at +0x75df1d0) is not view records.
+    #[cfg(windows)]
+    if execute && std::env::var("VICTORY_POOL_NOT_RECORDS").is_ok_and(|v| v.trim() == "1") {
+        let base = image.base();
+        let _ = std::thread::Builder::new().name("victory-pool-watch".into()).spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                // SAFETY: inside the mapped image's data (globals the title sets once at start).
+                let (from, len) = unsafe { (std::ptr::read_volatile((base + 0x75df1b8) as *const u64), std::ptr::read_volatile((base + 0x75df1d0) as *const u64)) };
+                if from != 0 && len != 0 && from < (1 << 32) && len < (1 << 32) {
+                    victory_hle::port_descriptors::not_records(from, from + len);
+                    break;
+                }
+            }
+        });
+    }
     // LOCAL (re-pool), option B: who posts the title's submission jobs.
     #[cfg(windows)]
     if execute && victory_loader::tagwatch::job_asked() {

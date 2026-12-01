@@ -436,7 +436,10 @@ pub(crate) fn sync_heaps() {
             if crate::port_descriptors::ask_due(frame) {
                 let began = std::time::Instant::now();
                 let phase = crate::timeline::span("the heaps' records: asking (renderer port 2's fallback)");
-                let taken = written.take(start as usize, end as usize);
+                let taken: Vec<(usize, usize)> = crate::port_descriptors::fallback_spans(start as usize, end as usize)
+                    .into_iter()
+                    .flat_map(|(from, to)| written.take(from, to))
+                    .collect();
                 phase.end();
                 spent[0] += since(began);
                 crate::port_descriptors::asked(&taken);
@@ -1806,6 +1809,9 @@ pub(crate) extern "system" fn create_heap(
     // trips over this.
     let placed = placement.address != 0 && placement.size == size;
     tracing::debug!(?desc, placed, "descriptor heap");
+    if placed && desc.flags & SHADER_VISIBLE != 0 {
+        tracing::info!(start = format_args!("{:#x}", placement.address), size = format_args!("{:#x}", size), count = desc.count, kind = desc.kind, "LOCAL: a placed shader-visible descriptor heap of the title");
+    }
     let (start, memory) = if placed {
         if placement.address.checked_add(size).is_none() {
             return E_INVALIDARG;

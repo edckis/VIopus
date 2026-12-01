@@ -260,6 +260,29 @@ pub(crate) fn ask_due(frame: u64) -> bool {
     true
 }
 
+/// LOCAL (re-pool), native-memory port piece 3: memory inside a placed view
+/// heap that holds no records of the title's (its command-block pool, which
+/// it keeps in the tail of its one 38 MB view heap). The fallback neither
+/// asks the watch about it (which guards its pages again, so every write of
+/// the title's command code there faults) nor reads it as records.
+static NOT_RECORDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Sets the range of [`NOT_RECORDS`] (`apps/victory`, `VICTORY_POOL_NOT_RECORDS=1`).
+pub fn not_records(from: u64, to: u64) {
+    NOT_RECORDS[0].store(from, Relaxed);
+    NOT_RECORDS[1].store(to, Relaxed);
+    tracing::info!(from = format_args!("{from:#x}"), to = format_args!("{to:#x}"), "renderer port 2: the fallback leaves out the title's command-block pool (VICTORY_POOL_NOT_RECORDS)");
+}
+
+/// `[start, end)` without [`NOT_RECORDS`]: the spans the fallback asks about.
+pub(crate) fn fallback_spans(start: usize, end: usize) -> Vec<(usize, usize)> {
+    let (from, to) = (NOT_RECORDS[0].load(Relaxed) as usize, NOT_RECORDS[1].load(Relaxed) as usize);
+    if from >= to || to <= start || from >= end {
+        return vec![(start, end)];
+    }
+    [(start, from.max(start)), (to.min(end), end)].into_iter().filter(|(a, b)| a < b).collect()
+}
+
 /// What the watch said was written (byte ranges), for later.
 pub(crate) fn asked(ranges: &[(usize, usize)]) {
     let mut f = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());

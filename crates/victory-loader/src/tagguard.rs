@@ -174,10 +174,16 @@ fn read24(at: u64) -> Option<[u64; 3]> {
 fn watch(base: usize, page: usize) {
     let idx = (page + RING_IDX) as *const AtomicU64;
     eprintln!("tag guard: on (walk steps at title+{:#x}, +{:#x} check their nodes)", SITES[0], SITES[1]);
-    let _ = base;
     let mut seen = 0u64;
+    let mut ticks = 0u64;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
+        ticks += 1;
+        if ticks % 60 == 20 {
+            // The command-block pool's globals (title+0x75df1a0..+0x75df1e0).
+            let g: Vec<String> = (0..8).map(|i| read24((base + 0x75df1a0 + i * 8) as u64).map_or("?".into(), |w| format!("{:#x}", w[0]))).collect();
+            eprintln!("tag guard: pool globals at title+0x75df1a0: {}", g.join(" "));
+        }
         // SAFETY: our page, written by the stub with lock xadd.
         let now = unsafe { &*idx }.load(Ordering::Acquire);
         if now == seen {

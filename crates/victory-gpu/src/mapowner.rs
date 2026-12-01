@@ -22,6 +22,8 @@ struct State {
     unknown: u64,
     /// Per chain: the first eight ranges it mapped.
     ranges: Vec<Vec<(usize, usize)>>,
+    /// Who of ours guarded blocks below 4 GiB: our call chain -> blocks.
+    guarders: HashMap<[usize; 10], u64>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -74,6 +76,21 @@ pub(crate) fn faulted(block: usize) {
     }
 }
 
+/// The layer is guarding blocks `[from, to)` (64 KiB blocks): below 4 GiB,
+/// counted by our call chain that asked.
+pub(crate) fn guarding(from: usize, to: usize) {
+    if !on() || from >= (1usize << 32) / crate::watch::BLOCK_PUB {
+        return;
+    }
+    let mut frames = [std::ptr::null_mut(); 10];
+    // SAFETY: a buffer of the length given.
+    unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, 10, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let chain = frames.map(|f| f as usize);
+    let Ok(mut s) = STATE.try_lock() else { return };
+    let s = s.get_or_insert_with(State::default);
+    *s.guarders.entry(chain).or_insert(0) += (to - from) as u64;
+}
+
 /// The log line (`crate::copystat::log`).
 pub(crate) fn log() {
     static ONCE_BASE: AtomicBool = AtomicBool::new(false);
@@ -91,5 +108,10 @@ pub(crate) fn log() {
         .take(12)
         .map(|&i| format!("faults {} mapped {} MB in {} calls by {:x?} at {:x?}", s.counts[i][0], s.counts[i][1] >> 20, s.counts[i][2], s.chains[i], s.ranges[i]))
         .collect();
+    let mut g: Vec<(&[usize; 10], &u64)> = s.guarders.iter().collect();
+    g.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+    for (chain, n) in g.iter().take(8) {
+        tracing::info!("map owner: blocks below 4 GiB guarded {n} times by our chain {:x?}", chain);
+    }
     tracing::info!(total, unknown = s.unknown, chains = s.chains.len(), "map owner (VICTORY_MAP_OWNER): guard faults since the start by who mapped the block; the most: {}", top.join(" | "));
 }
