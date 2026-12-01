@@ -644,22 +644,34 @@ impl Player {
                 .collect(),
             frame,
         };
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() { eprintln!("replay: check ..."); }
         player.check()?;
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() { eprintln!("replay: check done"); }
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
         let mut step = |what: &'static str, at: &mut Instant| {
             steps.push((what, at.elapsed()));
             *at = Instant::now();
         };
         let mut at = Instant::now();
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() { eprintln!("replay: make_resources ..."); }
         player.make_resources(options.buffers, &options.only_buffers)?;
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() { eprintln!("replay: make_resources done"); }
         step("resources", &mut at);
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() { eprintln!("replay: make_pipelines ..."); }
         player.make_pipelines(options.shaders.as_deref())?;
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() { eprintln!("replay: make_pipelines done"); }
         step("pipelines", &mut at);
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() { eprintln!("replay: make_descriptors ..."); }
         player.make_descriptors()?;
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() { eprintln!("replay: make_descriptors done"); }
         step("descriptors", &mut at);
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() { eprintln!("replay: load_contents ..."); }
         player.load_contents()?;
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() { eprintln!("replay: load_contents done"); }
         step("contents", &mut at);
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() { eprintln!("replay: make_masters ..."); }
         player.make_masters(options.buffers, options.restore)?;
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() { eprintln!("replay: make_masters done"); }
         step("copies to restore from", &mut at);
         let steps: Vec<String> = steps
             .iter()
@@ -1420,6 +1432,10 @@ impl Player {
         }
         for (n, batch) in batches.iter().enumerate() {
             let k = n % stagings.len();
+            if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
+                let bytes: u64 = batch.iter().map(|&(i, _)| parts[i].1).sum();
+                eprintln!("replay: upload batch {n} of {}: {} parts, {} MB", batches.len(), batch.len(), bytes >> 20);
+            }
             self.worker.wait(stagings[k].2)?;
             let map = stagings[k].1;
             let next = AtomicUsize::new(0);
@@ -1493,18 +1509,39 @@ impl Player {
             .map(|c| (c.clone(), c.len, c.file))
             .collect();
         let missing = self.frame.contents.len() - textures.len();
+        // (LOCAL: `VICTORY_REPLAY_NO_ALIAS` leaves out the aliasing barrier;
+        // `VICTORY_REPLAY_SPLIT=<n>` sends the moves n chunks of 1000 a submission.)
+        let split = std::env::var("VICTORY_REPLAY_SPLIT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
+        let no_alias = std::env::var_os("VICTORY_REPLAY_NO_ALIAS").is_some();
         self.worker.run(|list| {
             // SAFETY: an open list; live resources.
             unsafe {
                 for all in early.chunks(1000) {
                     list.ResourceBarrier(all);
                 }
-                list.ResourceBarrier(&[alias()]);
-                for all in into.chunks(1000) {
-                    list.ResourceBarrier(all);
+                if !no_alias {
+                    list.ResourceBarrier(&[alias()]);
                 }
             }
         })?;
+        let chunks: Vec<&[D3D12_RESOURCE_BARRIER]> = into.chunks(1000).collect();
+        for part in chunks.chunks(split.max(1)) {
+            self.worker.run(|list| {
+                for all in part {
+                    // SAFETY: an open list; live resources.
+                    unsafe { list.ResourceBarrier(all) };
+                }
+            })?;
+            if split != usize::MAX {
+                self.worker.wait_all()?;
+                if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
+                    eprintln!("replay: a part of the moves ran");
+                }
+            }
+        }
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
+            eprintln!("replay: load_contents: {} early moves and {} into copy destination done; {} parts to upload", early.len(), into.len(), textures.len());
+        }
         let file = File::open(self.folder.join("contents.bin"))?;
         self.upload(&textures, &file, |player, list, parts, staging| {
             for (c, len, at) in parts {
@@ -1515,7 +1552,14 @@ impl Player {
                 // SAFETY: an open list; live resources.
                 unsafe {
                     if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+                        if std::env::var_os("VICTORY_REPLAY_SKIP_BUFFERS").is_some() {
+                            continue;
+                        }
                         list.CopyBufferRegion(&o.res, c.first, staging, *at, *len);
+                        continue;
+                    }
+                    // (LOCAL: bisecting a hang while loading.)
+                    if std::env::var_os("VICTORY_REPLAY_SKIP_TEXTURES").is_some() {
                         continue;
                     }
                     let (all, _) = gpu::footprints(
