@@ -1567,6 +1567,19 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
+        // Ported from ReVIctory (list/syncs.rs, 2026-11-27): a sync of cache
+        // operations alone waits for no work on the console; a host barrier
+        // already does the cache maintenance, so it becomes nothing. One that
+        // makes the prefetch parser wait (indirect arguments) still ends the
+        // argument clamps' batch. Partial flushes and idles stay full waits.
+        match sync_plan(flags) {
+            SyncPlan::Nothing => return,
+            SyncPlan::Arguments => {
+                with_state(this, |_, state| state.synced());
+                return;
+            }
+            SyncPlan::Full => {}
+        }
         with_state(this, |_, state| state.synced());
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -2455,5 +2468,50 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+}
+
+/// What a title pipeline sync becomes on the host (ported from ReVIctory).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncPlan {
+    /// No wait, nothing for indirect arguments either.
+    Nothing,
+    /// No wait; the argument clamps' batch ends (the prefetch parser waited).
+    Arguments,
+    /// A full unordered access wait, as before.
+    Full,
+}
+
+/// `D3D12XBOX_SYNC_FLAGS`: the prefetch parser waits for the micro-engine.
+const SYNC_PFP_SYNC_ME: u32 = 0x40;
+/// `D3D12XBOX_SYNC_FLAGS`: the cache operations (instruction, GL1, metadata,
+/// constant, vector/GL0, GL2 invalidation and write-back).
+const SYNC_CACHES: u32 = 0xdfbf;
+
+/// `VICTORY_SYNC_CACHE_ONLY` (on; `0`: every sync is a full wait, as before).
+fn sync_cache_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_CACHE_ONLY").is_none_or(|v| v != "0"))
+}
+
+fn sync_plan(flags: u32) -> SyncPlan {
+    if !sync_cache_only() || flags & !(SYNC_CACHES | SYNC_PFP_SYNC_ME) != 0 {
+        return SyncPlan::Full;
+    }
+    if flags & SYNC_PFP_SYNC_ME != 0 { SyncPlan::Arguments } else { SyncPlan::Nothing }
+}
+
+#[cfg(test)]
+mod sync_plan_tests {
+    use super::*;
+    /// The title's syncs as logged (ReVIctory): partial flushes stay full
+    /// waits; cache-only ones become nothing, or end the clamps' batch.
+    #[test]
+    fn cache_only_syncs_wait_for_nothing() {
+        assert!(sync_plan(0x100000) == SyncPlan::Full);
+        assert!(sync_plan(0x700000) == SyncPlan::Full);
+        assert!(sync_plan(0xc280) == SyncPlan::Nothing);
+        assert!(sync_plan(0xc380) == SyncPlan::Nothing);
+        assert!(sync_plan(0xc3c0) == SyncPlan::Arguments);
     }
 }
