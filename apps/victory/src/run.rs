@@ -261,6 +261,17 @@ pub fn run(
             Err(why) => println!("frames ahead: not patched: {why}"),
         }
     }
+    // LOCAL (re-pool), native-memory port piece 1: flags set only when not set.
+    #[cfg(windows)]
+    if execute && victory_loader::lookbefore::asked() {
+        let size = image.info().size_of_image as usize;
+        let base = image.base();
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        match unsafe { victory_loader::lookbefore::apply(base, |len| victory_loader::frames_ahead::near_pub(base, size, len)) } {
+            Ok(n) => println!("look before: {n} flag stores of the title test before they write"),
+            Err(why) => println!("look before: not patched: {why}"),
+        }
+    }
     // LOCAL (re-pool), option B: who posts the title's submission jobs.
     #[cfg(windows)]
     if execute && victory_loader::tagwatch::job_asked() {
