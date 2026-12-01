@@ -1761,6 +1761,16 @@ fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Opti
 /// ([`half_outputs`]), the next 16-bit row of the signature that no input
 /// entry names, taken in row order (rows the metadata does give are taken
 /// first).
+/// Whether the depth and stencil tests come before the program runs
+/// (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`, bit 12). Not for one with a
+/// depth or stencil output, which the test needs. Ported from ReVIctory.
+pub(crate) fn tests_before(io: &StageIo, outputs: &[SigElement]) -> bool {
+    let StageIo::Ps { db_shader_control, .. } = io else {
+        return false;
+    };
+    db_shader_control >> 12 & 1 != 0 && !outputs.iter().any(|e| matches!(e.kind, 17..=20))
+}
+
 fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     let StageIo::Ps {
         inputs: entries, ..
@@ -1805,6 +1815,9 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        if super::shader::early_depth() && tests_before(&x.native.io, &s.outputs) {
+            s.flags |= flags::EARLY_DEPTH;
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
