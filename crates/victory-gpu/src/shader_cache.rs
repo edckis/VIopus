@@ -145,6 +145,11 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // VIopus (`VICTORY_SIZE_HANDLES=1`): RDNA4 compiler crash fix. Only
+        // when on, as port 5's.
+        if victory_shader::emit::size_handles() {
+            bytes.extend_from_slice(b"VICTORY_SIZE_HANDLES=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

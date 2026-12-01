@@ -33,8 +33,8 @@
 use std::collections::HashMap;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
-    successors,
+    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Tag, Term, Ty, TypeDef, V, for_each_operand,
+    pred, successors,
 };
 
 /// Dead-code elimination.
@@ -724,7 +724,25 @@ impl Module {
     }
 
     fn key(&self, i: u32) -> Option<Key> {
+        // VIopus (`VICTORY_SIZE_HANDLES=1`, from Vice-Tay 927da40): index
+        // clamps stay one per handle and every size query where the lowering
+        // put it: sharing either between handles makes AMD's RDNA4 compiler
+        // (`amdxc64.dll+0x861b9f`) read a null pointer.
+        let sizes = crate::emit::size_handles();
+        if sizes && self.tags.get(&i) == Some(&Tag::Clamp) {
+            return None;
+        }
         let inst = &self.insts[i as usize];
+        if sizes
+            && let Op::Call(f, _) = &inst.op
+            && self.funcs[*f as usize]
+                .name
+                .strip_prefix("dx.op.")
+                .unwrap_or(&self.funcs[*f as usize].name)
+                .starts_with("getDimensions")
+        {
+            return None;
+        }
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
                 // Integer sums, products and bit operations whichever way
@@ -1501,6 +1519,50 @@ mod tests {
         assert_eq!(body(&m, other), 2);
         assert_eq!(body(&m, join), 2);
         m.write();
+    }
+
+    /// With `VICTORY_SIZE_HANDLES` (from Vice-Tay 927da40): size queries and
+    /// index clamps are never reused, in the same block or below.
+    #[test]
+    fn size_queries_and_clamps_are_not_reused_with_size_handles() {
+        crate::emit::shader::SIZE_HANDLES_HERE.set(Some(true));
+        for passes in [0, REUSE, REUSE | LOADS, ALL] {
+            let Diamond { k: Kit { mut m, b, writes, .. }, x, y, then, .. } = diamond();
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t, i32t]);
+            m.ptr(fty);
+            let dims = m.function("dx.op.getDimensions", fty, Some(Attr::ReadOnly), false);
+            let first = m.call(b, dims, vec![x, y]);
+            let same_block = m.call(b, dims, vec![x, y]);
+            m.call(b, writes, vec![first, same_block]);
+            let below = m.call(then, dims, vec![x, y]);
+            m.call(then, writes, vec![below, below]);
+            m.optimise(passes);
+            assert_eq!(stores(&m, b), [[first, same_block]], "size query merged, passes={passes:#x}");
+            assert_eq!(stores(&m, then), [[below, below]], "size query merged below, passes={passes:#x}");
+            m.write();
+        }
+        for passes in [0, REUSE, ALL] {
+            let Diamond { k: Kit { mut m, b, writes, .. }, x, y, then, .. } = diamond();
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            m.ptr(fty);
+            let bin = m.function("dx.op.binary.i32", fty, Some(Attr::ReadNone), false);
+            let umin = m.i32(40);
+            let c1 = m.call(b, bin, vec![umin, x, y]);
+            m.tag(c1, Tag::Clamp);
+            let c2 = m.call(b, bin, vec![umin, x, y]);
+            m.tag(c2, Tag::Clamp);
+            m.call(b, writes, vec![c1, c2]);
+            let c3 = m.call(then, bin, vec![umin, x, y]);
+            m.tag(c3, Tag::Clamp);
+            m.call(then, writes, vec![c3, c3]);
+            m.optimise(passes);
+            assert_eq!(stores(&m, b), [[c1, c2]], "clamp merged, passes={passes:#x}");
+            assert_eq!(stores(&m, then), [[c3, c3]], "clamp merged below, passes={passes:#x}");
+            m.write();
+        }
+        crate::emit::shader::SIZE_HANDLES_HERE.set(None);
     }
 
     #[test]

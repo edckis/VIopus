@@ -379,8 +379,10 @@ impl Module {
     /// Notes what instruction `v` is for (see [`Tag`]); only when modules
     /// are counted.
     pub fn tag(&mut self, v: V, tag: Tag) {
+        // (Clamps also with `size_handles`: the clean-up keeps them one per
+        // handle.)
         if let V::Inst(i) = v
-            && census::enabled()
+            && (census::enabled() || (tag == Tag::Clamp && super::size_handles()))
         {
             self.tags.insert(i, tag);
         }

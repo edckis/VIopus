@@ -272,6 +272,28 @@ pub fn constants_raw() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// VIopus (`VICTORY_SIZE_HANDLES=1`; from Vice-Tay 927da40, upstream PR #258): AMD's RDNA4
+/// D3D12 compiler (`amdxc64.dll+0x861b9f`) reads a null pointer making some compute pipelines
+/// (~30 here, ray-tracing resolves, which the crash guard then leaves out) when a buffer's size
+/// query (`dx.op.getDimensions`) goes through the uniform heap handle its loads use, or when
+/// the clean-up shares one size query or one clamped index between handles. With the switch:
+/// a buffer's size is asked through a handle of its own marked non-uniform, and size queries
+/// and index clamps are never reused. Part of the translation: the shader cache keys on it.
+pub fn size_handles() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SIZE_HANDLES_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SIZE_HANDLES").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`size_handles`].
+    pub(crate) static SIZE_HANDLES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]
@@ -567,6 +589,26 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        self.nonuniform_handles += u32::from(nonuniform);
+        self.marked_heap_handle_at(block, index, sampler, nonuniform, props, bounded)
+    }
+
+    /// The handle a buffer's size is asked through ([`size_handles`]): marked non-uniform
+    /// for AMD's RDNA4 compiler, and not counted in `nonuniform_handles`, its index being
+    /// the same in every lane.
+    pub fn size_handle_at(&mut self, block: usize, index: V, props: (u32, u32), bounded: bool) -> V {
+        self.marked_heap_handle_at(block, index, false, true, props, bounded)
+    }
+
+    fn marked_heap_handle_at(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        bounded: bool,
+    ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
@@ -596,7 +638,6 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
-        self.nonuniform_handles += u32::from(nonuniform);
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
