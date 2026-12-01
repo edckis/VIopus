@@ -5284,7 +5284,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
-    {
+    let (key, entry_end) = {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
@@ -5295,13 +5295,99 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 }
                 return Some(shadow.clone());
             }
-            Some(_) => {}
+            Some((key, entry)) => (*key, entry.end),
             None => {
                 drop(map);
                 return loose(address, end, len <= 1, any);
             }
         }
+    };
+    if !make_outside() {
+        return make_locked(address, end, len, any);
     }
+    // VIopus (from ReVIctory, `VICTORY_MAKE_OUTSIDE`, on): the copy is made
+    // with no lock held, so making its D3D12 resource (0.5-2 ms with a
+    // residency wait) does not hold up every list thread reading the map.
+    // Two threads making the same copy: the first one put in the map wins,
+    // the other is let go (outside the lock).
+    let made = make(key, entry_end)?;
+    let (winner, carded) = {
+        let mut map = buffers();
+        let Some(entry) = map.get_mut(&key) else {
+            drop(map);
+            drop(made);
+            return loose(address, end, len <= 1, any);
+        };
+        match &entry.shadow {
+            Some(existing) => (existing.clone(), false),
+            None => {
+                entry.shadow = Some(made.clone());
+                let carded = made.card.is_some();
+                (made, carded)
+            }
+        }
+    };
+    if carded {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&winner));
+    }
+    Some(winner)
+}
+
+/// Whether a title buffer's copy is made outside the map's write lock
+/// (`VICTORY_MAKE_OUTSIDE`, on; `0`: under it, as before).
+fn make_outside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MAKE_OUTSIDE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The copy of the title buffer `[key.0, entry_end)`: placed in place where
+/// it can be, else a host buffer (the card's memory for the big ones).
+fn make(key: (u64, usize), entry_end: u64) -> Option<Arc<Shadow>> {
+    let len = entry_end - key.0;
+    let size = len.next_multiple_of(1 << 16);
+    let big = cards() && (size >= card_limits().0 || card_all()) && !inplace_big();
+    if let Some(placed) = crate::vram::place_for(key.0, len) {
+        return Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+    }
+    if let Some(placed) = crate::port::place_for(key.0, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+    }
+    if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+    }
+    let (buffer, data) = host()?.shared_buffer(size)?;
+    crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+    let (buffer, card) = match card_for(size) {
+        Some(on_card) => {
+            crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+            tracing::info!(start = format_args!("{:#x}", key.0), len, "a buffer's host copy is in the card's memory");
+            let card = Card {
+                staging: buffer,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                size,
+            };
+            (on_card, Some(card))
+        }
+        None => (buffer, None),
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if len >= 16 << 20 {
+        tracing::info!(start = format_args!("{:#x}", key.0), len, "large buffer copied to the host");
+    } else {
+        tracing::debug!(start = format_args!("{:#x}", key.0), len, "buffer copied to the host");
+    }
+    let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+    shadow.card = card;
+    Some(Arc::new(shadow))
+}
+
+/// [`lookup`]'s making of a copy under the map's write lock (the way before
+/// `VICTORY_MAKE_OUTSIDE`).
+fn make_locked(address: u64, end: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let mut map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
