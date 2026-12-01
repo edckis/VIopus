@@ -35,6 +35,7 @@
 //!   `VirtualProtect` fail with error 87), nor unmap a view in it. Pages
 //!   outside the opened part are free to change.
 
+use std::sync::Mutex;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -701,15 +702,45 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
 /// one's state: a millisecond in the title's big blocks, so ask when a
 /// copy is made, not when it is used).
 pub(crate) fn private_whole(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len);
+    // LOCAL (re-pool): runs `VirtualQuery` found committed, private and
+    // read-write, kept until title memory is freed ([`forget_runs`]). One
+    // question in the title's 1.3 GB region walks its page tables to the
+    // end: 7-13 ms, about once in ten frames, on the pass that makes the
+    // heaps' buffer views for a submission (run vq). `VICTORY_RUNS_KEPT=0`:
+    // asked every time, as before.
+    let kept = runs_kept();
+    if kept && KNOWN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, to)| from <= at && end <= to) {
+        return true;
+    }
     // SAFETY: plain data filled in by the query.
     let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
-    n != 0
-        && info.State == mem::MEM_COMMIT
-        && info.Type == mem::MEM_PRIVATE
-        && info.Protect == mem::PAGE_READWRITE
-        && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len)
+    let run = (info.BaseAddress as usize, (info.BaseAddress as usize).saturating_add(info.RegionSize));
+    let whole = n != 0 && info.State == mem::MEM_COMMIT && info.Type == mem::MEM_PRIVATE && info.Protect == mem::PAGE_READWRITE;
+    if kept && whole && run.1 - run.0 >= 1 << 20 {
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if known.len() < 256 && !known.contains(&run) {
+            known.push(run);
+        }
+    }
+    whole && run.1 >= end
+}
+
+/// [`private_whole`]'s runs.
+static KNOWN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn runs_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RUNS_KEPT").is_none_or(|v| v != "0"))
+}
+
+/// Title memory `[at, at + len)` was freed or decommitted (`len` 0: the
+/// whole allocation): the runs it touches are asked again.
+pub(crate) fn forget_runs(at: usize, len: usize) {
+    let end = if len == 0 { usize::MAX } else { at.saturating_add(len) };
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(from, to)| to <= at || from >= end);
 }
 
 fn hr<T>(result: &windows::core::Result<T>) -> String {

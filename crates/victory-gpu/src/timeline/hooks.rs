@@ -192,7 +192,21 @@ wrapped! {
         measured("ReadProcessMemory", size, || unsafe { real(process, at, to, size, done) })
     };
     24 VirtualQuery(at: Handle, info: Handle, size: usize) -> usize => |real: unsafe extern "system" fn(Handle, Handle, usize) -> usize| {
-        measured("VirtualQuery", 0, || unsafe { real(at, info, size) })
+        let began = std::time::Instant::now();
+        let r = measured("VirtualQuery", 0, || unsafe { real(at, info, size) });
+        // LOCAL (re-pool): who asks the slow questions (over 1 ms), the first 40.
+        if began.elapsed().as_micros() > 1000 {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+                let mut frames = [std::ptr::null_mut(); 12];
+                // SAFETY: a buffer of the length given.
+                unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, 12, frames.as_mut_ptr(), std::ptr::null_mut()) };
+                // SAFETY: the process's own module.
+                let exe = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) } as usize;
+                eprintln!("slow VirtualQuery {} us at {:#x} (exe {exe:#x}): {:x?}", began.elapsed().as_micros(), at as usize, frames.map(|f| f as usize));
+            }
+        }
+        r
     };
     25 VirtualAlloc(at: Handle, size: usize, kind: u32, protect: u32) -> Handle => |real: unsafe extern "system" fn(Handle, usize, u32, u32) -> Handle| {
         measured("VirtualAlloc", size, || unsafe { real(at, size, kind, protect) })
