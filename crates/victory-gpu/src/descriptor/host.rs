@@ -2829,7 +2829,28 @@ impl HostHeap {
             }
             let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
+                // LOCAL (re-pool): would a cache across recordings have had it?
+                #[cfg(feature = "diagnostics")]
+                let mut was_earlier = false;
+                #[cfg(feature = "diagnostics")]
+                if listed_stats_on() {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let earlier = SEEN.with(|seen| {
+                        let mut seen = seen.borrow_mut();
+                        if seen.len() > 200_000 {
+                            seen.clear();
+                        }
+                        !seen.insert(words)
+                    });
+                    LISTED_STATS[usize::from(earlier)].fetch_add(1, Relaxed);
+                    was_earlier = earlier;
+                }
                 let view = super::view_at(words[1], words[2])?;
+                #[cfg(feature = "diagnostics")]
+                if listed_stats_on() && is_texture_view(&view) {
+                    // (Textures among the views made: [3]; repeats among those: [4].)
+                    LISTED_STATS[3 + usize::from(was_earlier)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
@@ -2846,6 +2867,10 @@ impl HostHeap {
                 views.made.insert(words, ListView { view, at, twin, kept, listed });
             }
             let made = &views.made[&words];
+            #[cfg(feature = "diagnostics")]
+            if listed_stats_on() {
+                LISTED_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             self.copy_from(index, views.slot(made.at));
             if made.twin && twins {
                 self.copy_from(self.raw + index, views.slot(made.at + 1));
@@ -6136,6 +6161,37 @@ struct ListView {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
+/// LOCAL (re-pool) `VICTORY_LISTED_STATS=1`: [`HostHeap::make_listed`]'s
+/// views made new in a recording that this thread had made in an earlier one
+/// ([1]) or not ([0]), and calls ([2]); logged by [`listed_stats_log`].
+#[cfg(feature = "diagnostics")]
+pub(crate) static LISTED_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static SEEN: std::cell::RefCell<std::collections::HashSet<[u32; 3], std::hash::BuildHasherDefault<crate::host::AddressHash>>> = Default::default();
+}
+
+#[cfg(feature = "diagnostics")]
+fn listed_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LISTED_STATS").is_some_and(|v| v == "1"))
+}
+
+/// The line of [`LISTED_STATS`] (`crate::copystat::log`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn listed_stats_log(frames: f64) {
+    if !listed_stats_on() {
+        return;
+    }
+    let s = LISTED_STATS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::shadow::buffers_changed();
+    let epochs = (now - LAST.swap(now, std::sync::atomic::Ordering::Relaxed)) as f64 / frames;
+    tracing::info!("listed views: the buffer map changed {epochs:.1} times per frame");
+    tracing::info!("listed views per frame (VICTORY_LISTED_STATS): {:.0} calls, {:.0} made new, of them {:.0} made by an earlier recording of the same thread; textures {:.0} of the made, {:.0} of them made earlier", s[2], s[0] + s[1], s[1], s[3] + s[4], s[4]);
+}
+
 struct ListViews {
     recording: u64,
     heap: ID3D12DescriptorHeap,
