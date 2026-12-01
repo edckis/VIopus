@@ -266,11 +266,23 @@ fn ask(what: &str, from: u32) {
     // below was asked, so these stayed normal while the title's job workers
     // run at the highest (ReVIctory's finding on a 5800X3D: 3-5 %; ours, a
     // 9800X3D, has one kind too).
-    if our_priority() {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
-        let p = if what == "victory-submit" { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL };
-        // SAFETY: our own thread.
-        unsafe { SetThreadPriority(GetCurrentThread(), p) };
+    match our_priority() {
+        1 => {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+            let p = if what == "victory-submit" { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL };
+            // SAFETY: our own thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), p) };
+        }
+        // LOCAL (re-pool) `VICTORY_OUR_PRIORITY=2`: the threads the frame's
+        // chain waits on (submit, heap sync and its records, relay, landing and
+        // wide helpers, aside) at the title's job workers' highest; the list
+        // recorders (4.8 cores of bulk work) stay normal.
+        2 if !what.starts_with("victory-list") => {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+            // SAFETY: our own thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+        }
+        _ => {}
     }
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
@@ -346,7 +358,7 @@ mod tests {
 }
 
 /// `VICTORY_OUR_PRIORITY=1` (see [`ask`]).
-fn our_priority() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_OUR_PRIORITY").is_some_and(|v| v == "1"))
+fn our_priority() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| std::env::var("VICTORY_OUR_PRIORITY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
