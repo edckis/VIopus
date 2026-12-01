@@ -1532,6 +1532,29 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`legacy_mul_data`], for its thread only.
+    pub(super) static TEST_LEGACY_DATA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// VIopus (`VICTORY_LEGACY_MUL=data`, from ReVIctory; off): on an RDNA host,
+/// a console legacy product (`v_mul_legacy`: 0 times anything is 0) tests
+/// only the factors that may be an infinity or no number, what the program
+/// reads (memory, constants, inputs, other lanes) and sums and products of
+/// it being taken as finite. ReVIctory: 30 % of the tests gone, card time
+/// -5 % on its capture; the risk is 0 times an infinity read from memory
+/// giving no number where the console gives 0 (black or flashing pixels).
+/// Part of the translation: the shader cache keys on it.
+pub fn legacy_mul_data() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_DATA.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LEGACY_MUL").is_ok_and(|v| v.trim() == "data"))
+}
+
 /// The bits of [`super::rdna`] that count on this host.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
@@ -4659,6 +4682,26 @@ impl<'a> Lower<'a> {
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
+            }
+            if legacy_mul_data() {
+                // VIopus (`VICTORY_LEGACY_MUL=data`, from ReVIctory): each
+                // factor's own test, which the clean-up drops for a factor it
+                // finds finite (`opt::Module::legacy_product`).
+                self.s.m.finite_reads = true;
+                let test = |l: &mut Self, x: V| l.s.m.cmp(c, pred::OEQ, x, zero);
+                let z = match (fa, fb) {
+                    (true, _) => test(self, a),
+                    (_, true) => test(self, b),
+                    _ => {
+                        let (az, bz) = (test(self, a), test(self, b));
+                        self.s.m.bin(c, Bin::Or, az, bz)
+                    }
+                };
+                let r = self.s.m.select(c, z, zero, m);
+                if let V::Inst(i) = r {
+                    self.s.m.legacy.insert(i);
+                }
+                return r;
             }
             let asked = match (fa, fb) {
                 (true, _) => a,

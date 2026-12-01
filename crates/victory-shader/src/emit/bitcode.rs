@@ -226,6 +226,16 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// VIopus (`VICTORY_LEGACY_MUL=data`, from ReVIctory): selects of legacy
+    /// products (`select(a == 0 || b == 0, 0, a * b)`) whose tests the
+    /// clean-up drops for factors it finds finite once every join is known
+    /// (`opt::Module::legacy_product`).
+    pub(crate) legacy: std::collections::HashSet<u32>,
+    /// With [`Module::legacy`]: what the program reads is taken to be finite
+    /// (`Module::finite_data`).
+    pub(crate) finite_reads: bool,
+    /// [`Module::nonfinite`], made once the joins are complete.
+    pub(super) nonfinite_cache: Option<Vec<bool>>,
 }
 
 impl Module {

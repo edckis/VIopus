@@ -150,6 +150,10 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::size_handles() {
             bytes.extend_from_slice(b"VICTORY_SIZE_HANDLES=1");
         }
+        // VIopus (`VICTORY_LEGACY_MUL=data`): the form of legacy products.
+        if victory_shader::emit::legacy_mul_data() {
+            bytes.extend_from_slice(b"VICTORY_LEGACY_MUL=data");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
