@@ -7514,12 +7514,14 @@ impl HostList {
     /// the list keeps from recording to recording, the batch's place in it
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
-    pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
-        use crate::indirect::batch::{JOBS, SLOT};
+    /// `jobs`: the most records of a batch (the same in every call of a
+    /// run: the pool's buffers are all of one size).
+    pub(crate) fn batch_place(&self, jobs: u32) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
+        use crate::indirect::batch::SLOT;
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
+            let size = u64::from(BATCHES * jobs * SLOT);
             let made = take_batch_buffer(size)?;
             args.0.push(made);
         }
@@ -7527,7 +7529,7 @@ impl HostList {
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
         let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        Some((args.0[buffer].clone(), i * jobs * SLOT, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
