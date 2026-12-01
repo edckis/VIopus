@@ -173,6 +173,8 @@ fn read24(at: u64) -> Option<[u64; 3]> {
 #[cfg(windows)]
 fn watch(base: usize, page: usize) {
     let idx = (page + RING_IDX) as *const AtomicU64;
+    eprintln!("tag guard: on (walk steps at title+{:#x}, +{:#x} check their nodes)", SITES[0], SITES[1]);
+    let _ = base;
     let mut seen = 0u64;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
