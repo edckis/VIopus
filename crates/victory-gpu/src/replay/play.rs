@@ -779,8 +779,11 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x1000;
+        // Flags a replay has no use for: sharing, display, not zeroed; and not
+        // resident (0x800): the layer makes its memory so and makes it resident
+        // itself, the replay never does, so the first copy into such memory was
+        // a page fault that hangs the card (found by ReVIctory, docs/card-time.md).
+        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x800 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -1533,7 +1536,7 @@ impl Player {
                 }
             })?;
             if split != usize::MAX {
-                self.worker.wait_all()?;
+                self.worker.idle()?;
                 if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
                     eprintln!("replay: a part of the moves ran");
                 }

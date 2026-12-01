@@ -1377,9 +1377,49 @@ impl View {
 /// texture: making those host slots would make every host copy at once.
 /// They are made when the texture is: translated shaders index the heap
 /// directly, so a slot is not always made again by the draw that reads it.
+/// (Each slot with the frame it was last written in.)
 #[cfg(windows)]
-static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<(u64, u64)>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether a texture the title fills, whose view the title writes into a
+/// slot again in a later frame while it has no host copy, is given its host
+/// copy then (`VICTORY_WAITING_AGAIN`, on; `0`: only once more than
+/// [`wait_for`]'s many slots wait, as before). Ported from ReVIctory
+/// (zeex64, 2026-11-27/28): the title rewrites its draws' tables into slots
+/// it uses again two frames later; a texture its shaders pick from the heap by
+/// index is never made by a draw reading it through a table, and the texture
+/// pass that would make it finds the slot written with another view by then,
+/// so objects (a car lamp's glass) blinked between nothing and the stand-in.
+/// Targets (the host renders to or writes them) keep waiting for the first
+/// pass that renders into them: making them early filled the card's budget.
+#[cfg(windows)]
+fn waiting_again() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAITING_AGAIN").is_none_or(|v| v != "0"))
+}
+
+/// Slot `handle` was written with a view of a texture whose waiting slots
+/// are `slots`, in `frame`: whether it was written in an earlier frame
+/// already ([`waiting_again`]). Another slot written earlier does not count.
+#[cfg(windows)]
+fn note_waiting(slots: &mut Vec<(u64, u64)>, handle: u64, frame: u64) -> bool {
+    match slots.iter_mut().find(|(h, _)| *h == handle) {
+        Some((_, at)) => {
+            let again = *at < frame;
+            *at = frame;
+            again
+        }
+        None => {
+            slots.push((handle, frame));
+            false
+        }
+    }
+}
+
+/// Textures made by [`waiting_again`] since the start.
+#[cfg(windows)]
+pub(crate) static MADE_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
@@ -1402,17 +1442,23 @@ fn wait_for(resource: usize, handle: u64) {
     /// A texture with more slots waiting than this is in use for all we
     /// know (its views are being copied about): its host copy is made.
     const MOST: usize = 64;
-    let many = {
+    let frame = crate::frame::current();
+    let (many, again) = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         let slots = waiting.entry(resource).or_default();
-        if !slots.contains(&handle) {
-            slots.push(handle);
-        }
-        slots.len() > MOST
+        let again = note_waiting(slots, handle, frame);
+        (slots.len() > MOST, again && waiting_again())
     };
-    if many {
+    let again = again && crate::resource::title_fills(resource as This);
+    if many || again {
         // Makes it, and notes it made.
-        let _ = crate::resource::host_copy(resource as This);
+        let made = crate::resource::host_copy(resource as This).is_some();
+        if again && !many && made {
+            let n = MADE_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(resource = format_args!("{resource:#x}"), made = n, "a texture whose view was written into a slot again while it had no host copy is made (VICTORY_WAITING_AGAIN)");
+            }
+        }
     } else if !crate::resource::host_waits(resource as This) {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.
@@ -1431,7 +1477,7 @@ pub(crate) fn make_waiting() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&resource);
-        for handle in handles.into_iter().flatten() {
+        for (handle, _) in handles.into_iter().flatten() {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
