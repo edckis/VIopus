@@ -2,6 +2,17 @@
 
 A personal fork of [VIctory](https://github.com/Marvisak/VIctory), the compatibility layer that runs an Xbox Series title on Windows from files you supply. VIopus is tuned for an **AMD Ryzen + Radeon RX 9070 XT** PC. The end goal is more than 60 fps in the open world, from real rendered frames only (no frame generation). A stable 30 fps is the first stop, the point where it becomes playable.
 
+> [!WARNING]
+> **Paused (2026-12-02).** Work on VIopus stops here; the plan is to wait for other projects' releases.
+> The best build is this branch: run **`Play-Best.cmd`** (Series S, release build, the fastest settings measured:
+> about 24-25 fps standing and 26-28 driving on the RX 9070 XT in the test save). It plays your own save and snapshots
+> it before and after.
+>
+> Known issues left open: trees and some objects vanish at mid distance (about 40-50 m) and come back closer. The
+> title's tree culling does pick the mid LOD, and every draw runs, but the LOD crossfade stays stuck (a half-faded
+> tree stays half-faded), so the mid LOD is drawn fully faded out. With `VICTORY_PORT_LOW=1` (on in `Play-Best.cmd`,
+> about 10% faster) the sky can blink black for a frame while moving; `VICTORY_PORT_LOW=0` avoids it.
+
 > [!NOTE]
 > **Priorities, in this order:**
 >
