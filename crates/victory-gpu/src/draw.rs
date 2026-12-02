@@ -3347,6 +3347,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+        crate::census::note(self.pipeline, "mesh", x, 0, ran);
     }
 
     /// The walls trace (`crate::host::walls_trace`): one log line per
@@ -3841,6 +3842,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+        crate::census::note(self.pipeline, "draw", vertices, instances, ran);
     }
 
     /// Whether the bound pipeline completes rectangles itself, in the
@@ -3946,6 +3948,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+        crate::census::note(self.pipeline, "indexed", indices, instances, ran);
     }
 }
 
@@ -4027,6 +4030,18 @@ impl State {
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
     pub(crate) fn execute_indirect(
+        &mut self,
+        list: &HostList,
+        (kind, stride, max): (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        let ran = self.execute_indirect_inner(list, (kind, stride, max), arguments, count);
+        crate::census::note(self.pipeline, &format!("indirect{kind}{}", if count.is_some() { "+count" } else { "" }), max, stride, ran);
+        ran
+    }
+
+    fn execute_indirect_inner(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),

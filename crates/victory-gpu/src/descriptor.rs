@@ -1706,7 +1706,70 @@ pub(crate) extern "system" fn create_placed_srv(
     if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
         tidy_resource(&mut resource);
         tidy_view(false, &mut desc[..10]);
+        if resource[0] != 1 {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            zero_watch(handle, address, &resource, &desc);
+            // `VICTORY_PLACED_ZERO=keep`: a placeholder view at address 0 (the
+            // title's streaming makes one, then the real view ~10 frames on)
+            // leaves a slot that shows a placed texture of the same dimension
+            // as it is, instead of reading zeros meanwhile.
+            if address == 0
+                && placed_zero_keep()
+                && matches!(view(handle), Some(View::Placed(false, old, d)) if old[0] != 1 && d[1] == desc[1] && (u64::from(d[10]) | u64::from(d[11]) << 32) != 0)
+            {
+                ZERO_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        }
         record(handle, View::Placed(false, resource, desc));
+    }
+}
+
+/// Placeholder views at address 0 left out ([`placed_zero_keep`]).
+pub(crate) static ZERO_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn placed_zero_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PLACED_ZERO").is_ok_and(|v| v.trim() == "keep"))
+}
+
+/// LOCAL (re-pool) diagnosis: placed texture views made at address 0 (the
+/// host has no texture there: they read zeros). Counts them, and whether the
+/// title makes the same slot again later with an address (and how soon).
+fn zero_watch(handle: u64, address: u64, resource: &[u32; 14], desc: &[u32; 16]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ZERO: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> = std::sync::Mutex::new(None);
+    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let frame = crate::frame::current();
+    let mut map = ZERO.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    if address == 0 {
+        let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        map.insert(handle, frame);
+        if n <= 8 || n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                handle = format_args!("{handle:#x}"),
+                frame,
+                "zero watch: placed texture view at address 0: resource {resource:?}, view {:?}",
+                &desc[..]
+            );
+        }
+    } else if let Some(made) = map.remove(&handle) {
+        let n = COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+        COUNTS[2].fetch_add(frame.saturating_sub(made), Ordering::Relaxed);
+        if n <= 8 || n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                after_frames = frame.saturating_sub(made),
+                mean_after = COUNTS[2].load(Ordering::Relaxed) as f64 / n as f64,
+                zero_made = COUNTS[0].load(Ordering::Relaxed),
+                kept = ZERO_KEPT.load(Ordering::Relaxed),
+                still_zero = map.len(),
+                address = format_args!("{address:#x}"),
+                "zero watch: a slot made at address 0 made again with an address"
+            );
+        }
     }
 }
 

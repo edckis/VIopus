@@ -410,15 +410,31 @@ fn note_before(index: u32, was: u64, by: &'static str) {
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    TEXTURE
-        .get_or_init(|| {
+    TEXTURE.get_or_init(|| one_texel([0x80; 4])).as_ref()
+}
+
+/// LOCAL (re-pool) diagnosis: an opaque magenta 1x1 texture.
+fn magenta() -> Option<&'static ID3D12Resource> {
+    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    TEXTURE.get_or_init(|| one_texel([255, 0, 255, 255])).as_ref()
+}
+
+/// `VICTORY_PLACED_ZERO=magenta`: placed texture views at address 0 (the
+/// host has no texture there; they read zeros) show opaque magenta instead.
+fn placed_zero_magenta() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PLACED_ZERO").is_ok_and(|v| v.trim() == "magenta"))
+}
+
+/// A 1x1 RGBA8 texture of `texel`.
+fn one_texel(texel: [u8; 4]) -> Option<ID3D12Resource> {
             let host = host()?;
             let device = &host.device;
             let (from, data) = host.upload_buffer(256)?;
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                std::ptr::copy_nonoverlapping(texel.as_ptr(), data, 4);
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -475,8 +491,6 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
                 Some(made)
             }
-        })
-        .as_ref()
 }
 
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
@@ -4575,6 +4589,22 @@ fn make_twinned(
                 return make(&view, at);
             }
             const BUFFER: u32 = 1;
+            if resource[0] != BUFFER && !*unordered && desc[1] == 4 && placed_zero_magenta()
+                && (u64::from(desc[10]) | u64::from(desc[11]) << 32) == 0
+                && let Some(texture) = magenta()
+            {
+                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                // SAFETY: a slot of our heap, a live texture.
+                unsafe { host.device.CreateShaderResourceView(texture, Some(&view), at) };
+                return Some(Some(texture.clone()));
+            }
             if resource[0] != BUFFER {
                 // shortcut: unordered access to a texture the title placed
                 // itself is not mirrored; give it a resource as shader

@@ -106,6 +106,22 @@ static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// memory.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
     on() && at.checked_add(len).is_some_and(|end| end <= low() && len > 0) && !(skip_low() && at < LOW)
+        && (at >= LOW || low_range().is_none_or(|(a, b)| at >= a && at + len <= b))
+}
+
+/// LOCAL (re-pool) diagnosis of the one-frame black sky with the 32-bit heap
+/// in place: `VICTORY_PORT_LOW_RANGE=0xA-0xB` keeps in place only title
+/// buffers below 4 GiB that lie inside `[A, B)`; the rest of the heap is a copy.
+fn low_range() -> Option<(u64, u64)> {
+    static RANGE: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let v = std::env::var("VICTORY_PORT_LOW_RANGE").ok()?;
+        let (a, b) = v.trim().split_once('-')?;
+        let num = |t: &str| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok();
+        let r = (num(a)?, num(b)?);
+        tracing::info!(from = format_args!("{:#x}", r.0), to = format_args!("{:#x}", r.1), "VICTORY_PORT_LOW_RANGE: only this part of the 32-bit heap in place");
+        Some(r)
+    })
 }
 
 /// Local experiment (2026-11-27): `VICTORY_PORT_LOW=0` leaves the title's

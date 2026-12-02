@@ -6953,6 +6953,24 @@ impl HostList {
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
+        // LOCAL (re-pool): `VICTORY_TEXBACK_LOG=1` logs each kind of title
+        // texture shaders write, once (candidates for VICTORY_TEXTURE_BACK).
+        static LOG: OnceLock<bool> = OnceLock::new();
+        if *LOG.get_or_init(|| std::env::var_os("VICTORY_TEXBACK_LOG").is_some_and(|v| v == "1"))
+            && let Some(kind) = crate::resource::texture_kind(resource)
+        {
+            static SEEN: Mutex<Vec<(u64, u32, u32)>> = Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&kind) {
+                seen.push(kind);
+                tracing::warn!(
+                    kind = format_args!("{}x{}f{}", kind.0, kind.1, kind.2),
+                    frame = crate::frame::current(),
+                    copied_back = crate::texback::wanted(resource),
+                    "texback log: a kind of title texture shaders write"
+                );
+            }
+        }
         if !crate::texback::wanted(resource) {
             return;
         }
@@ -9923,6 +9941,20 @@ impl Host {
                 list.ResourceBarrier(&pre);
                 list.CopyResource(&back, texture);
             }
+            // LOCAL (re-pool): VICTORY_SKY_PROBE=1, the one-frame black sky.
+            let sky = if crate::skyprobe::on() {
+                crate::skyprobe::record(
+                    &self.device,
+                    list,
+                    texture,
+                    !composed,
+                    D3D12_RESOURCE_STATES(state_u32 as i32),
+                    frame,
+                    FINISHED.load(Ordering::Acquire),
+                )
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| {
@@ -9989,6 +10021,9 @@ impl Host {
                     0
                 }
             };
+            if let Some(slot) = sky {
+                crate::skyprobe::sent(slot, flown);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
