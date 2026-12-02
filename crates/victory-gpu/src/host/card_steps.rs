@@ -200,7 +200,7 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
             Step::Refresh(shadow, at, len) => copies.iter().any(|w| {
                 // VIopus: both title memory in place: the refresh does
                 // nothing, and the card writes the very bytes read, in queue
-                // order (`VICTORY_CARD_STEPS_INPLACE=1`).
+                // order (`VICTORY_CARD_STEPS_INPLACE=2`).
                 let same_memory = inplace_refresh() && shadow.in_place() && w.shadow.as_ref().is_some_and(|s| s.in_place());
                 let hit = !same_memory
                     && w.from < *at + *len

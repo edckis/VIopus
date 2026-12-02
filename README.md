@@ -24,7 +24,20 @@ A personal fork of [VIctory](https://github.com/Marvisak/VIctory), the compatibi
 
 **This repository contains no game files, code or assets.** You need your own copy of the title. VIopus is not affiliated with or endorsed by the title's developer or publisher.
 
-## Where it stands (2026-11-27)
+## Where it stands (2026-11-28, night)
+
+**2026-11-29: play the release build.** It runs about 8% faster than the diagnostics build these numbers were measured with: 21.9 against 20.3 fps standing in clean alternating runs. `Play-VIopus.cmd` now picks it up (see *How to run*).
+
+**About 21 fps standing and 21–28 on foot in the city on this PC.** A GPU profile (Radeon GPU Profiler) changed the picture:
+
+- **The card is not the wall.** With VIctory's keep-awake shader off, the profiler calls the frame CPU-bound: the card does about 24–28 ms of real work and sits idle about 40% of the frame, waiting for submissions. (The keep-awake shader, `VICTORY_CARD_AWAKE`, makes the card look fully busy in profiles; it is still worth about +6%, so it stays on.)
+- **The game's main thread is not the wall either.** It spends about two thirds of its time waiting for GPU fences.
+- **The wall is the hand-off through the layer**: copies that must land before the next submission can be prepared leave the card idle.
+- **First fix from this:** `VICTORY_CARD_STEPS_INPLACE=1` (on by default in `tools/settings.cmd`) does one copy a frame on the card instead of waiting 8–10 ms for it: **+9% standing** in clean A/B runs (20.9–21.0 vs 19.1–19.3 fps).
+
+Details are in [docs/where-the-limits-are.md](docs/where-the-limits-are.md), which also lists what was tried before.
+
+### Measurements of 2026-11-27
 
 These runs use the Series S profile and the same test save: a city street at noon, about 12,000 draws a frame standing. Each run is 90 s standing, then 90 s running on foot (about 7,000 draws a frame), using `tools\bench7.ps1`. The test save is reset before every run, so the place and hour are always the same. Runs of the same build on different days differ by 1.5–4 fps, so treat small differences as noise.
 
@@ -119,10 +132,15 @@ The numbers mean the following:
 ## How to run
 
 1. Install Rust: the toolchain is pinned in `rust-toolchain.toml`, and `rustup` fetches it. You also need the MSVC build tools with a Windows SDK.
-2. Build the diagnostics build, which all the numbers above are of:
+2. Build the release build, the one to play with. It runs about 8% faster than the diagnostics build and uses about 1 GB less memory (2026-11-29: 21.9 against 20.3 fps standing, clean A/B):
+   ```powershell
+   cargo build --locked --release -p victory
+   ```
+   The numbers in this README before 2026-11-29 are of the diagnostics build, which the tools in `tools\` use for their measurements (frame lines, timelines, per-command timing):
    ```powershell
    cargo build --locked --profile diag -p victory --features diagnostics
    ```
+   `Play-VIopus.cmd` runs the release build when there is one, the diagnostics build otherwise.
 3. Tell VIopus where your copy of the game is. Create `local.cmd` next to this README; git ignores it:
    ```bat
    @echo off
@@ -131,7 +149,7 @@ The numbers mean the following:
 4. Translate the shaders once. This takes about 80 s:
    ```powershell
    $env:VICTORY_CACHE_DIR = "$env:LOCALAPPDATA\VIctory\cache-viopus"
-   .\target\diag\victory.exe shaders "D:\path\to\your\game\shaders.rpf"
+   .\target\release\victory.exe shaders "D:\path\to\your\game\shaders.rpf"
    ```
 5. Run `Play-VIopus.cmd` and press Enter at the title screen.
    - It snapshots your saves before and after the game, with `tools\backup-saves.ps1`.
